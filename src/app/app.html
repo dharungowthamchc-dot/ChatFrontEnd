@@ -1,0 +1,28 @@
+@if (!chat.currentUser()) {
+  <app-login />
+} @else {
+  <main class="workspace-frame" [class.chat-open]="!!chat.activePeerId()">
+    <div class="sidebar-pane">
+      <app-sidebar
+        (openProfile)="profileOpen.set(true)"
+        (openAddUser)="openAddUserModal($event)"
+      />
+    </div>
+    <div class="chat-pane">
+      <app-chat-window (openAddUser)="openAddUserModal('')" />
+    </div>
+  </main>
+
+  @if (profileOpen()) {
+    <app-profile-modal (closeModal)="profileOpen.set(false)" />
+  }
+
+  @if (addUserOpen()) {
+    <app-add-user-modal
+      [initialUsername]="addUserSeed()"
+      (closeModal)="addUserOpen.set(false)"
+    />
+  }
+
+  <app-call-overlay />
+}

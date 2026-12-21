@@ -1,0 +1,232 @@
+<aside class="sidebar">
+  @if (chat.currentUser(); as me) {
+    <header class="sidebar-header">
+      <button type="button" class="me-pill" (click)="openProfile.emit()" title="Edit profile">
+        <span class="avatar-circle sm" [style.background]="me.avatarColor">
+          {{ getInitials(me.displayName) }}
+          <span class="online-dot" [class.offline]="chat.connectionState() !== 'connected'"></span>
+        </span>
+        <span class="me-text">
+          <strong>{{ me.displayName }}</strong>
+          <small>
+            @if (chat.connectionState() === 'connected') {
+              &#64;{{ me.username }} • connected
+            } @else {
+              {{ chat.connectionState() }}...
+            }
+          </small>
+        </span>
+      </button>
+
+      <div class="header-actions">
+        <button
+          type="button"
+          class="icon-btn add-user-btn"
+          (click)="openAddUser.emit('')"
+          title="Add new user"
+          aria-label="Add new user"
+        >
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="8.5" cy="7" r="4"/>
+            <line x1="20" y1="8" x2="20" y2="14"/>
+            <line x1="23" y1="11" x2="17" y2="11"/>
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          (click)="chat.toggleSound()"
+          [title]="chat.soundEnabled() ? 'Mute notification sound' : 'Unmute notification sound'"
+          aria-label="Toggle notification sound"
+        >
+          @if (chat.soundEnabled()) {
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+            </svg>
+          } @else {
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+              <line x1="23" y1="9" x2="17" y2="15"/>
+              <line x1="17" y1="9" x2="23" y2="15"/>
+            </svg>
+          }
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          (click)="chat.toggleTheme()"
+          [title]="chat.darkTheme() ? 'Switch to light theme' : 'Switch to dark theme'"
+          aria-label="Toggle color theme"
+        >
+          @if (chat.darkTheme()) {
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="5"/>
+              <line x1="12" y1="1" x2="12" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="23"/>
+              <line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/>
+              <line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/>
+              <line x1="1" y1="12" x2="3" y2="12"/>
+              <line x1="21" y1="12" x2="23" y2="12"/>
+              <line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/>
+              <line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/>
+            </svg>
+          } @else {
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>
+            </svg>
+          }
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          (click)="chat.logout()"
+          title="Switch user / Sign out"
+          aria-label="Sign out"
+        >
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+            <polyline points="16 17 21 12 16 7"/>
+            <line x1="21" y1="12" x2="9" y2="12"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+  }
+
+  <div class="search-wrap">
+    <div class="search-box">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="11" cy="11" r="8"/>
+        <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+      </svg>
+      <input
+        type="text"
+        placeholder="Search or start new chat"
+        [ngModel]="chat.searchQuery()"
+        (ngModelChange)="chat.searchQuery.set($event)"
+      />
+      @if (chat.searchQuery()) {
+        <button type="button" class="clear-search" (click)="chat.searchQuery.set('')" aria-label="Clear search">
+          &times;
+        </button>
+      }
+    </div>
+
+    <div class="filter-pills">
+      <button
+        type="button"
+        class="filter-pill"
+        [class.active]="chat.contactFilter() === 'all'"
+        (click)="chat.contactFilter.set('all')"
+      >
+        All
+      </button>
+      <button
+        type="button"
+        class="filter-pill"
+        [class.active]="chat.contactFilter() === 'unread'"
+        (click)="chat.contactFilter.set('unread')"
+      >
+        Unread @if (chat.totalUnreadCount() > 0) { ({{ chat.totalUnreadCount() }}) }
+      </button>
+      <button
+        type="button"
+        class="filter-pill"
+        [class.active]="chat.contactFilter() === 'online'"
+        (click)="chat.contactFilter.set('online')"
+      >
+        Online
+      </button>
+    </div>
+  </div>
+
+  <div class="contact-list" role="list">
+    @for (contact of chat.filteredContacts(); track contact.id) {
+      <button
+        type="button"
+        role="listitem"
+        class="contact-row"
+        [class.active]="chat.activePeerId() === contact.id"
+        (click)="selectContact(contact.id)"
+      >
+        <span class="avatar-circle" [style.background]="contact.avatarColor">
+          @if (contact.isBot) {
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="11" width="18" height="10" rx="2"/>
+              <circle cx="12" cy="5" r="2"/>
+              <path d="M12 7v4"/>
+              <line x1="8" y1="16" x2="8" y2="16"/>
+              <line x1="16" y1="16" x2="16" y2="16"/>
+            </svg>
+          } @else {
+            {{ getInitials(contact.displayName) }}
+          }
+          @if (contact.online) {
+            <span class="online-dot"></span>
+          }
+        </span>
+
+        <span class="contact-body">
+          <span class="contact-top">
+            <span class="name-wrap">
+              <strong>{{ contact.displayName }}</strong>
+              @if (contact.isBot) {
+                <span class="bot-badge">AI Bot</span>
+              }
+            </span>
+            @if (contact.lastMessage) {
+              <time [class.unread-time]="(contact.unreadCount || 0) > 0">
+                {{ formatShortTime(contact.lastMessage.createdAt) }}
+              </time>
+            }
+          </span>
+
+          <span class="contact-bottom">
+            @if (isContactTyping(contact)) {
+              <span class="typing-preview">typing...</span>
+            } @else {
+              <span class="msg-preview">
+                @if (contact.lastMessage && contact.lastMessage.senderId === chat.currentUser()?.id) {
+                  <span
+                    class="tick-inline"
+                    [class.read]="contact.lastMessage.status === 'read'"
+                  >
+                    {{ contact.lastMessage.status === 'sent' ? '✓' : '✓✓' }}
+                  </span>
+                }
+                {{ getPreviewText(contact) }}
+              </span>
+            }
+
+            @if ((contact.unreadCount || 0) > 0) {
+              <span class="unread-badge">{{ contact.unreadCount }}</span>
+            }
+          </span>
+        </span>
+      </button>
+    } @empty {
+      <div class="empty-contacts">
+        <p>No matching chats found.</p>
+        @if (chat.searchQuery().trim()) {
+          <button
+            type="button"
+            class="empty-add-btn"
+            (click)="openAddUser.emit(chat.searchQuery().trim())"
+          >
+            + Add &amp; chat with "{{ chat.searchQuery().trim() }}"
+          </button>
+        } @else {
+          <button type="button" class="empty-add-btn" (click)="openAddUser.emit('')">
+            + Add a new user
+          </button>
+        }
+      </div>
+    }
+  </div>
+</aside>

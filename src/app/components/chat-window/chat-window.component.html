@@ -1,0 +1,373 @@
+@if (chat.activePeer(); as peer) {
+  <section class="chat-shell">
+    <header class="chat-header">
+      <div class="peer-left">
+        <button
+          type="button"
+          class="icon-btn mobile-back"
+          (click)="chat.selectPeer(null)"
+          aria-label="Back to chats"
+        >
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="19" y1="12" x2="5" y2="12"/>
+            <polyline points="12 19 5 12 12 5"/>
+          </svg>
+        </button>
+
+        <span class="avatar-circle sm" [style.background]="peer.avatarColor">
+          @if (peer.isBot) {
+            🤖
+          } @else {
+            {{ getInitials(peer.displayName) }}
+          }
+          @if (peer.online) {
+            <span class="online-dot"></span>
+          }
+        </span>
+
+        <div class="peer-meta">
+          <div class="peer-title">
+            <strong>{{ peer.displayName }}</strong>
+            @if (peer.isBot) {
+              <span class="bot-badge">AI Bot</span>
+            }
+          </div>
+          <small [class.typing-status]="chat.activeTypingLabel()">
+            @if (chat.activeTypingLabel(); as typingText) {
+              {{ typingText }}
+            } @else if (peer.isBot) {
+              Smart Assistant • always online
+            } @else if (peer.online) {
+              online
+            } @else {
+              {{ formatLastSeen(peer.lastSeen) }}
+            }
+          </small>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        @if (!peer.isBot) {
+          <button
+            type="button"
+            class="icon-btn"
+            [disabled]="!peer.online"
+            (click)="call.startCall(peer, 'video')"
+            [title]="peer.online ? 'Video call' : peer.displayName + ' is offline'"
+            aria-label="Start video call"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="23 7 16 12 23 17 23 7"/>
+              <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="icon-btn"
+            [disabled]="!peer.online"
+            (click)="call.startCall(peer, 'audio')"
+            [title]="peer.online ? 'Voice call' : peer.displayName + ' is offline'"
+            aria-label="Start voice call"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="header-tab-btn"
+            (click)="chat.openUserTab(peer.username)"
+            title="Open a second browser tab signed in as this user to test live chat"
+          >
+            Open Tab
+          </button>
+        }
+
+        <button
+          type="button"
+          class="icon-btn"
+          (click)="toggleSearch()"
+          title="Search messages"
+          aria-label="Search messages"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"/>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn"
+          (click)="clearChat()"
+          title="Clear conversation"
+          aria-label="Clear conversation"
+        >
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="3 6 5 6 21 6"/>
+            <path d="M19 6l-1 14H6L5 6"/>
+            <path d="M10 11v6"/>
+            <path d="M14 11v6"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    @if (!call.isSecureContext) {
+      <div class="insecure-banner">
+        <span>Audio &amp; video calls require HTTPS on LAN URLs.</span>
+        <a [href]="call.httpsSwitchUrl">Switch to HTTPS</a>
+      </div>
+    }
+
+    @if (showInChatSearch()) {
+      <div class="in-chat-search">
+        <input
+          type="text"
+          placeholder="Filter messages in this chat..."
+          [ngModel]="inChatQuery()"
+          (ngModelChange)="inChatQuery.set($event)"
+        />
+        @if (inChatQuery()) {
+          <button type="button" class="clear-btn" (click)="inChatQuery.set('')">Clear</button>
+        }
+      </div>
+    }
+
+    <div class="messages-viewport" #messagesViewport>
+      <div class="doodle-bg" aria-hidden="true"></div>
+
+      @if (chat.loadingMessages()) {
+        <div class="center-notice">Loading conversation...</div>
+      } @else {
+        <div class="encryption-pill">
+          @if (peer.isBot) {
+            🤖 You are chatting with <strong>WhatsBot AI</strong>. Try "help", "who is online", or math like "25 * 8".
+          } @else {
+            🔒 Live person-to-person Socket.IO chat with <strong>{{ peer.displayName }}</strong>. Type <code>&#64;bot</code> anytime for AI help.
+          }
+        </div>
+
+        @for (msg of displayedMessages(); track msg.id; let idx = $index) {
+          @if (shouldShowDateDivider(idx, displayedMessages())) {
+            <div class="date-divider">
+              <span>{{ formatDateDivider(msg.createdAt) }}</span>
+            </div>
+          }
+
+          <app-message-bubble
+            [message]="msg"
+            [currentUserId]="chat.currentUser()?.id || ''"
+            (reply)="startReply($event)"
+            (react)="chat.reactToMessage($event.messageId, $event.emoji)"
+            (deleteMsg)="chat.deleteMessageForEveryone($event)"
+            (previewImage)="lightboxImage.set($event)"
+          />
+        }
+
+        @if (chat.activeTypingLabel()) {
+          <div class="typing-bubble">
+            <span></span><span></span><span></span>
+          </div>
+        }
+      }
+    </div>
+
+    <footer class="composer-wrap">
+      @if (peer.isBot) {
+        <div class="prompt-chips">
+          @for (prompt of botPrompts; track prompt) {
+            <button type="button" class="prompt-chip" (click)="sendQuickPrompt(prompt)">{{ prompt }}</button>
+          }
+        </div>
+      }
+
+      @if (chat.replyingTo(); as replyTarget) {
+        <div class="reply-banner">
+          <div class="reply-banner-content">
+            <strong>Replying to {{ replyTarget.senderId === chat.currentUser()?.id ? 'Yourself' : replyTarget.senderName }}</strong>
+            <span>
+              {{
+                replyTarget.attachment && !replyTarget.text
+                  ? (replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
+                      ? '🎤 Voice message'
+                      : '📷 Photo')
+                  : replyTarget.text
+              }}
+            </span>
+          </div>
+          <button type="button" class="icon-btn" (click)="chat.replyingTo.set(null)" aria-label="Cancel reply">&times;</button>
+        </div>
+      }
+
+      @if (pendingAttachment(); as att) {
+        <div class="attachment-preview">
+          @if (att.kind === 'audio') {
+            <span class="audio-chip">🎤 Audio ready</span>
+          } @else {
+            <img [src]="att.dataUrl" [alt]="att.name" />
+          }
+          <span>{{ att.name }}</span>
+          <button type="button" class="icon-btn" (click)="pendingAttachment.set(null)" aria-label="Remove attachment">&times;</button>
+        </div>
+      }
+
+      @if (attachmentError()) {
+        <div class="attachment-error">{{ attachmentError() }}</div>
+      }
+
+      @if (showEmojiPicker()) {
+        <div class="emoji-popover">
+          @for (emoji of emojis; track emoji) {
+            <button type="button" (click)="appendEmoji(emoji)">{{ emoji }}</button>
+          }
+        </div>
+      }
+
+      @if (isRecording()) {
+        <div class="recording-bar">
+          <button
+            type="button"
+            class="icon-btn rec-cancel-btn"
+            (click)="cancelRecording()"
+            title="Discard voice message"
+            aria-label="Discard voice message"
+          >
+            🗑
+          </button>
+
+          <div class="rec-status">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <strong>Recording voice message...</strong>
+            <time>{{ formatAudioDuration(recordingSeconds()) }}</time>
+          </div>
+
+          <button
+            type="button"
+            class="send-btn"
+            (click)="stopAndSendRecording()"
+            title="Send voice message"
+            aria-label="Send voice message"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor">
+              <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+            </svg>
+          </button>
+        </div>
+      } @else {
+        <div class="composer-bar">
+          <button
+            type="button"
+            class="icon-btn"
+            (click)="showEmojiPicker.set(!showEmojiPicker())"
+            title="Emoji"
+            aria-label="Toggle emoji picker"
+          >
+            😊
+          </button>
+
+          <input
+            #filePicker
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4"
+            hidden
+            (change)="onFileSelected($event)"
+          />
+          <button
+            type="button"
+            class="icon-btn"
+            (click)="filePicker.click()"
+            title="Attach image or audio"
+            aria-label="Attach image or audio"
+          >
+            <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+            </svg>
+          </button>
+
+          @if (!peer.isBot) {
+            <button
+              type="button"
+              class="bot-mention-btn"
+              (click)="insertBotMention()"
+              title="Ask WhatsBot AI inside this chat"
+            >
+              &#64;bot
+            </button>
+          }
+
+          <textarea
+            #composerInput
+            rows="1"
+            placeholder="Type a message (Enter to send)"
+            [ngModel]="draft()"
+            (ngModelChange)="onDraftInput($event)"
+            (keydown)="onComposerKeydown($event)"
+          ></textarea>
+
+          @if (draft().trim() || pendingAttachment()) {
+            <button
+              type="button"
+              class="send-btn"
+              (click)="send()"
+              aria-label="Send message"
+            >
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor">
+                <path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/>
+              </svg>
+            </button>
+          } @else {
+            <button
+              type="button"
+              class="send-btn"
+              [disabled]="sendingVoice()"
+              (click)="startRecording()"
+              title="Record voice message"
+              aria-label="Record voice message"
+            >
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+                <line x1="12" y1="19" x2="12" y2="23"/>
+                <line x1="8" y1="23" x2="16" y2="23"/>
+              </svg>
+            </button>
+          }
+        </div>
+      }
+    </footer>
+  </section>
+} @else {
+  <section class="empty-splash">
+    <div class="splash-inner">
+      <div class="splash-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="44" height="44" fill="none" stroke="currentColor" stroke-width="1.6">
+          <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+        </svg>
+      </div>
+      <h2>WhatsChat Real-Time Messenger</h2>
+      <p>
+        Select a contact from the left sidebar to start a live person-to-person Socket.IO conversation
+        with delivery ticks, typing indicators, reactions, and image sharing.
+      </p>
+      <div class="splash-actions">
+        <button type="button" class="splash-btn" (click)="openAddUser.emit()">
+          + Add New User
+        </button>
+        <button type="button" class="splash-btn secondary" (click)="chat.selectPeer('whatsbot')">
+          Chat with WhatsBot AI
+        </button>
+      </div>
+      <small>Tip: Open a second browser tab with another user (e.g. Bob or Alice) to test live 2-way messaging.</small>
+    </div>
+  </section>
+}
+
+@if (lightboxImage(); as src) {
+  <div class="lightbox" (click)="lightboxImage.set(null)">
+    <img [src]="src" alt="Image preview" (click)="$event.stopPropagation()" />
+    <button type="button" class="lightbox-close" (click)="lightboxImage.set(null)" aria-label="Close preview">&times;</button>
+  </div>
+}

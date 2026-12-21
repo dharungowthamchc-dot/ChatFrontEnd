@@ -1,0 +1,102 @@
+<div class="modal-backdrop" (click)="closeModal.emit()">
+  <div class="modal-card" (click)="$event.stopPropagation()" role="dialog" aria-modal="true" aria-label="Add New User">
+    <header class="modal-header">
+      <div>
+        <h2>Add New User</h2>
+        <p class="modal-subtitle">Create a user contact so you can chat with each other in real time</p>
+      </div>
+      <button type="button" class="icon-btn" (click)="closeModal.emit()" aria-label="Close">
+        &times;
+      </button>
+    </header>
+
+    <form class="add-user-form" (ngSubmit)="submit(false)">
+      <label class="field">
+        <span>Username / Handle *</span>
+        <input
+          type="text"
+          name="username"
+          placeholder="e.g. priya, rahul, dev_team"
+          [ngModel]="username()"
+          (ngModelChange)="username.set($event)"
+          required
+          autocomplete="off"
+        />
+      </label>
+
+      <label class="field">
+        <span>Display Name</span>
+        <input
+          type="text"
+          name="displayName"
+          placeholder="e.g. Priya Sharma"
+          [ngModel]="displayName()"
+          (ngModelChange)="displayName.set($event)"
+          autocomplete="off"
+        />
+      </label>
+
+      <div class="two-col">
+        <label class="field">
+          <span>Phone (optional)</span>
+          <input
+            type="text"
+            name="phone"
+            placeholder="+1 555-0199"
+            [ngModel]="phone()"
+            (ngModelChange)="phone.set($event)"
+            autocomplete="off"
+          />
+        </label>
+
+        <label class="field">
+          <span>About Status</span>
+          <input
+            type="text"
+            name="about"
+            placeholder="Hey there! I am using WhatsChat."
+            [ngModel]="about()"
+            (ngModelChange)="about.set($event)"
+            autocomplete="off"
+          />
+        </label>
+      </div>
+
+      @if (error()) {
+        <div class="error-box" role="alert">
+          <span>{{ error() }}</span>
+          @if (existingUser(); as existing) {
+            <div class="existing-actions">
+              <button type="button" class="inline-link" (click)="openExisting(false)">
+                Chat with {{ existing.displayName }}
+              </button>
+              <button type="button" class="inline-link" (click)="openExisting(true)">
+                Open Tab as &#64;{{ existing.username }}
+              </button>
+            </div>
+          }
+        </div>
+      }
+
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary" (click)="closeModal.emit()">Cancel</button>
+        <button
+          type="button"
+          class="btn-outline"
+          [disabled]="!username().trim() || submitting()"
+          (click)="submit(true)"
+          title="Adds user and opens a second browser tab signed in as them"
+        >
+          Add &amp; Open Tab
+        </button>
+        <button
+          type="submit"
+          class="btn-primary"
+          [disabled]="!username().trim() || submitting()"
+        >
+          {{ submitting() ? 'Adding...' : 'Add & Chat' }}
+        </button>
+      </div>
+    </form>
+  </div>
+</div>

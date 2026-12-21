@@ -1,0 +1,53 @@
+<div class="modal-backdrop" (click)="closeModal.emit()">
+  <div class="modal-card" (click)="$event.stopPropagation()" role="dialog" aria-modal="true" aria-label="Edit Profile">
+    <header class="modal-header">
+      <h2>Profile</h2>
+      <button type="button" class="icon-btn" (click)="closeModal.emit()" aria-label="Close">
+        &times;
+      </button>
+    </header>
+
+    @if (chat.currentUser(); as me) {
+      <div class="profile-avatar-row">
+        <span class="avatar-circle lg" [style.background]="me.avatarColor">
+          {{ getInitials(displayName() || me.displayName) }}
+        </span>
+        <div>
+          <div class="handle-text">&#64;{{ me.username }}</div>
+          <div class="phone-text">{{ me.phone }}</div>
+        </div>
+      </div>
+
+      <form class="profile-form" (ngSubmit)="save()">
+        <label class="field">
+          <span>Your Name</span>
+          <input
+            type="text"
+            name="displayName"
+            [ngModel]="displayName()"
+            (ngModelChange)="displayName.set($event)"
+            required
+          />
+        </label>
+
+        <label class="field">
+          <span>About</span>
+          <input
+            type="text"
+            name="about"
+            [ngModel]="about()"
+            (ngModelChange)="about.set($event)"
+            placeholder="Hey there! I am using WhatsChat."
+          />
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" (click)="closeModal.emit()">Cancel</button>
+          <button type="submit" class="btn-primary" [disabled]="!displayName().trim() || saving()">
+            {{ saving() ? 'Saving...' : 'Save Changes' }}
+          </button>
+        </div>
+      </form>
+    }
+  </div>
+</div>

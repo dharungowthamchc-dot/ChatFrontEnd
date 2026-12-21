@@ -1,0 +1,35 @@
+.workspace-frame {
+  height: 100vh;
+  width: 100vw;
+  display: grid;
+  grid-template-columns: 360px 1fr;
+  background: var(--wa-bg-app);
+  overflow: hidden;
+}
+
+.sidebar-pane,
+.chat-pane {
+  height: 100vh;
+  min-width: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 960px) {
+  .workspace-frame {
+    grid-template-columns: 310px 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .workspace-frame {
+    grid-template-columns: 1fr;
+  }
+
+  .workspace-frame.chat-open .sidebar-pane {
+    display: none;
+  }
+
+  .workspace-frame:not(.chat-open) .chat-pane {
+    display: none;
+  }
+}

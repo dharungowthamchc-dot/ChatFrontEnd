@@ -1,0 +1,750 @@
+import { Injectable, computed, inject, signal } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { Subject, firstValueFrom } from 'rxjs';
+import { io, Socket } from 'socket.io-client';
+import { environment } from '../../environments/environment';
+import {
+  AuthResponse,
+  ChatMessage,
+  ContactSummary,
+  CreateUserPayload,
+  CreateUserResponse,
+  LoginPayload,
+  MessageAttachment,
+  UserProfile,
+} from '../models/chat.models';
+
+const SESSION_KEY = 'whatschat_session_user_v1';
+const THEME_KEY = 'whatschat_theme_v1';
+
+export function buildConversationId(userA: string, userB: string): string {
+  return [userA, userB].sort().join(':');
+}
+
+@Injectable({
+  providedIn: 'root',
+})
+export class ChatService {
+  private readonly http = inject(HttpClient);
+  private socket: Socket | null = null;
+  private typingTimeout: ReturnType<typeof setTimeout> | null = null;
+  private isTypingSent = false;
+  private audioCtx: AudioContext | null = null;
+
+  readonly callSignal$ = new Subject<{ event: string; payload: unknown }>();
+
+  readonly currentUser = signal<UserProfile | null>(null);
+  readonly contacts = signal<ContactSummary[]>([]);
+  readonly activePeerId = signal<string | null>(null);
+  readonly messages = signal<ChatMessage[]>([]);
+  readonly typingByConversation = signal<Record<string, string>>({});
+  readonly connectionState = signal<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  readonly replyingTo = signal<ChatMessage | null>(null);
+  readonly searchQuery = signal<string>('');
+  readonly contactFilter = signal<'all' | 'unread' | 'online'>('all');
+  readonly authError = signal<string | null>(null);
+  readonly loadingMessages = signal<boolean>(false);
+  readonly soundEnabled = signal<boolean>(true);
+  readonly darkTheme = signal<boolean>(this.loadInitialTheme());
+
+  readonly activePeer = computed<ContactSummary | null>(() => {
+    const peerId = this.activePeerId();
+    if (!peerId) return null;
+    return this.contacts().find((c) => c.id === peerId) ?? null;
+  });
+
+  readonly filteredContacts = computed<ContactSummary[]>(() => {
+    const query = this.searchQuery().trim().toLowerCase();
+    const filter = this.contactFilter();
+    return this.contacts().filter((contact) => {
+      if (filter === 'unread' && !(contact.unreadCount && contact.unreadCount > 0)) {
+        return false;
+      }
+      if (filter === 'online' && !contact.online) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        contact.displayName.toLowerCase().includes(query) ||
+        contact.username.toLowerCase().includes(query) ||
+        (contact.lastMessage?.text || '').toLowerCase().includes(query)
+      );
+    });
+  });
+
+  readonly activeTypingLabel = computed<string | null>(() => {
+    const me = this.currentUser();
+    const peerId = this.activePeerId();
+    if (!me || !peerId) return null;
+    const convId = buildConversationId(me.id, peerId);
+    return this.typingByConversation()[convId] ?? null;
+  });
+
+  readonly totalUnreadCount = computed<number>(() =>
+    this.contacts().reduce((sum, contact) => sum + (contact.unreadCount || 0), 0)
+  );
+
+  constructor() {
+    this.applyThemeClass(this.darkTheme());
+    this.restoreSession();
+  }
+
+  toggleTheme(): void {
+    const next = !this.darkTheme();
+    this.darkTheme.set(next);
+    this.applyThemeClass(next);
+    try {
+      localStorage.setItem(THEME_KEY, next ? 'dark' : 'light');
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  toggleSound(): void {
+    this.soundEnabled.update((v) => !v);
+  }
+
+  private loadInitialTheme(): boolean {
+    try {
+      const saved = localStorage.getItem(THEME_KEY);
+      if (saved === 'light') return false;
+      if (saved === 'dark') return true;
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  }
+
+  private applyThemeClass(isDark: boolean): void {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('theme-light', !isDark);
+    document.documentElement.classList.toggle('theme-dark', isDark);
+  }
+
+  private restoreSession(): void {
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const urlUser = params.get('user')?.trim();
+        const chatWith = params.get('chatWith')?.trim();
+        if (urlUser) {
+          window.history.replaceState({}, '', window.location.pathname);
+          void this.login({ username: urlUser }).then((ok) => {
+            if (ok && chatWith) {
+              void this.selectPeer(chatWith);
+            }
+          });
+          return;
+        }
+      }
+
+      const raw = sessionStorage.getItem(SESSION_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as LoginPayload;
+      if (saved?.username) {
+        void this.login(saved);
+      }
+    } catch {
+      // Ignore invalid session data
+    }
+  }
+
+  private persistSession(payload: LoginPayload): void {
+    try {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private clearSession(): void {
+    try {
+      sessionStorage.removeItem(SESSION_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  private ensureSocket(): Socket {
+    if (this.socket) return this.socket;
+
+    this.connectionState.set('connecting');
+    const socket = io(environment.backendUrl, {
+      transports: ['websocket', 'polling'],
+      autoConnect: true,
+      reconnection: true,
+    });
+
+    socket.on('connect', () => {
+      this.connectionState.set('connected');
+      const existing = this.currentUser();
+      if (existing) {
+        this.authenticateSocket({
+          username: existing.username,
+          displayName: existing.displayName,
+          about: existing.about,
+        });
+      }
+    });
+
+    socket.on('disconnect', () => {
+      this.connectionState.set('disconnected');
+    });
+
+    socket.on('connect_error', () => {
+      this.connectionState.set('disconnected');
+    });
+
+    socket.on('users:updated', (allUsers: UserProfile[]) => {
+      this.mergeIncomingUsers(allUsers);
+    });
+
+    socket.on('message:new', (message: ChatMessage) => {
+      this.handleIncomingMessage(message);
+    });
+
+    socket.on(
+      'messages:status-bulk',
+      (payload: { conversationId: string; messageIds: string[]; status: 'delivered' | 'read'; readBy?: string }) => {
+        this.handleStatusBulk(payload);
+      }
+    );
+
+    socket.on('message:updated', (updated: ChatMessage) => {
+      this.handleMessageUpdated(updated);
+    });
+
+    socket.on('chat:cleared', (payload: { conversationId: string }) => {
+      this.handleChatCleared(payload.conversationId);
+    });
+
+    socket.on(
+      'typing:update',
+      (payload: { userId: string; peerId?: string; conversationId?: string; isTyping: boolean }) => {
+        this.handleTypingUpdate(payload);
+      }
+    );
+
+    const callEvents = [
+      'call:incoming',
+      'call:accepted',
+      'call:offer',
+      'call:answer',
+      'call:ice-candidate',
+      'call:media-state',
+      'call:ended',
+      'call:sync-close',
+    ];
+    for (const eventName of callEvents) {
+      socket.on(eventName, (payload: unknown) => {
+        this.callSignal$.next({ event: eventName, payload });
+      });
+    }
+
+    this.socket = socket;
+    return socket;
+  }
+
+  emitCallSignal<TRes = unknown>(
+    event: string,
+    payload: unknown,
+    ack?: (res: TRes) => void
+  ): boolean {
+    if (!this.socket?.connected) return false;
+    if (ack) {
+      this.socket.emit(event, payload, ack);
+    } else {
+      this.socket.emit(event, payload);
+    }
+    return true;
+  }
+
+  async login(payload: LoginPayload): Promise<boolean> {
+    this.authError.set(null);
+    const socket = this.ensureSocket();
+
+    if (!socket.connected) {
+      socket.connect();
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(new Error('Could not connect to chat server at ' + environment.backendUrl));
+        }, 20000);
+        const onConnect = () => {
+          cleanup();
+          resolve();
+        };
+        const onError = () => {
+          cleanup();
+          reject(new Error('Cannot reach Node.js Socket server at ' + environment.backendUrl));
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          socket.off('connect', onConnect);
+          socket.off('connect_error', onError);
+        };
+        socket.on('connect', onConnect);
+        socket.on('connect_error', onError);
+      }).catch((err: Error) => {
+        this.authError.set(err.message);
+      });
+
+      if (this.authError()) return false;
+    }
+
+    const res = await this.authenticateSocket(payload);
+    if (!res.ok || !res.user) {
+      this.authError.set(res.error || 'Failed to sign in');
+      return false;
+    }
+
+    this.persistSession({
+      username: res.user.username,
+      displayName: res.user.displayName,
+      about: res.user.about,
+    });
+    return true;
+  }
+
+  private authenticateSocket(payload: LoginPayload): Promise<AuthResponse> {
+    return new Promise((resolve) => {
+      const socket = this.ensureSocket();
+      socket.emit('auth:login', payload, (res: AuthResponse) => {
+        if (res?.ok && res.user) {
+          this.currentUser.set(res.user);
+          if (res.contacts) {
+            this.contacts.set(this.sortContacts(res.contacts));
+          }
+          const active = this.activePeerId();
+          if (active) {
+            void this.loadConversation(active);
+          }
+        }
+        resolve(res || { ok: false, error: 'No response from server' });
+      });
+    });
+  }
+
+  logout(): void {
+    this.callSignal$.next({ event: 'local:logout', payload: null });
+    this.stopTyping();
+    this.clearSession();
+    if (this.socket) {
+      this.socket.disconnect();
+      this.socket = null;
+    }
+    this.connectionState.set('disconnected');
+    this.currentUser.set(null);
+    this.contacts.set([]);
+    this.activePeerId.set(null);
+    this.messages.set([]);
+    this.typingByConversation.set({});
+    this.replyingTo.set(null);
+    this.authError.set(null);
+  }
+
+  async selectPeer(peerId: string | null): Promise<void> {
+    this.stopTyping();
+    this.replyingTo.set(null);
+    this.activePeerId.set(peerId);
+
+    if (!peerId) {
+      this.messages.set([]);
+      return;
+    }
+
+    await this.loadConversation(peerId);
+    this.markConversationAsRead(peerId);
+  }
+
+  private async loadConversation(peerId: string): Promise<void> {
+    const me = this.currentUser();
+    if (!me) return;
+
+    this.loadingMessages.set(true);
+    try {
+      const data = await firstValueFrom(
+        this.http.get<{ messages: ChatMessage[] }>(
+          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}`
+        )
+      );
+      if (this.activePeerId() === peerId) {
+        this.messages.set(data.messages || []);
+      }
+    } catch {
+      if (this.activePeerId() === peerId) {
+        this.messages.set([]);
+      }
+    } finally {
+      this.loadingMessages.set(false);
+    }
+  }
+
+  async sendMessage(text: string, attachment: MessageAttachment | null = null): Promise<boolean> {
+    const me = this.currentUser();
+    const peerId = this.activePeerId();
+    if (!me || !peerId || !this.socket?.connected) return false;
+
+    const trimmed = text.trim();
+    if (!trimmed && !attachment) return false;
+
+    this.stopTyping();
+    const replyTarget = this.replyingTo();
+    this.replyingTo.set(null);
+
+    return new Promise((resolve) => {
+      this.socket!.emit(
+        'message:send',
+        {
+          recipientId: peerId,
+          text: trimmed,
+          attachment,
+          replyTo: replyTarget
+            ? {
+                id: replyTarget.id,
+                senderId: replyTarget.senderId,
+                senderName: replyTarget.senderId === me.id ? me.displayName : replyTarget.senderName,
+                text:
+                  replyTarget.attachment && !replyTarget.text
+                    ? replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
+                      ? '🎤 Voice message'
+                      : '📷 Photo'
+                    : replyTarget.text,
+              }
+            : null,
+        },
+        (res: { ok: boolean }) => {
+          resolve(Boolean(res?.ok));
+        }
+      );
+    });
+  }
+
+  notifyTyping(): void {
+    const peerId = this.activePeerId();
+    if (!peerId || !this.socket?.connected) return;
+
+    if (!this.isTypingSent) {
+      this.isTypingSent = true;
+      this.socket.emit('typing:start', { recipientId: peerId });
+    }
+
+    if (this.typingTimeout) {
+      clearTimeout(this.typingTimeout);
+    }
+    this.typingTimeout = setTimeout(() => {
+      this.stopTyping();
+    }, 1500);
+  }
+
+  stopTyping(): void {
+    if (this.typingTimeout) {
+      clearTimeout(this.typingTimeout);
+      this.typingTimeout = null;
+    }
+    if (this.isTypingSent && this.socket?.connected && this.activePeerId()) {
+      this.socket.emit('typing:stop', { recipientId: this.activePeerId() });
+    }
+    this.isTypingSent = false;
+  }
+
+  markConversationAsRead(peerId: string): void {
+    const me = this.currentUser();
+    if (!me || !this.socket?.connected) return;
+
+    this.socket.emit('messages:read', { peerId });
+    this.contacts.update((list) =>
+      list.map((c) => (c.id === peerId ? { ...c, unreadCount: 0 } : c))
+    );
+  }
+
+  reactToMessage(messageId: string, emoji: string): void {
+    if (!this.socket?.connected) return;
+    this.socket.emit('message:react', { messageId, emoji });
+  }
+
+  deleteMessageForEveryone(messageId: string): void {
+    if (!this.socket?.connected) return;
+    this.socket.emit('message:delete', { messageId });
+  }
+
+  clearActiveChat(): void {
+    const peerId = this.activePeerId();
+    if (!peerId || !this.socket?.connected) return;
+    this.socket.emit('chat:clear', { peerId });
+  }
+
+  async fetchAvailableUsers(): Promise<UserProfile[]> {
+    try {
+      const data = await firstValueFrom(
+        this.http.get<{ users: UserProfile[] }>(`${environment.backendUrl}/api/users`)
+      );
+      return (data.users || []).filter((u) => !u.isBot);
+    } catch {
+      return [];
+    }
+  }
+
+  async createUser(payload: CreateUserPayload): Promise<CreateUserResponse> {
+    if (this.socket?.connected && this.currentUser()) {
+      return new Promise((resolve) => {
+        this.socket!.emit('user:create', payload, (res: CreateUserResponse) => {
+          if (res?.ok && res.user) {
+            this.ensureContactInList(res.user);
+          }
+          resolve(res || { ok: false, error: 'Failed to create user' });
+        });
+      });
+    }
+
+    try {
+      const res = await firstValueFrom(
+        this.http.post<CreateUserResponse>(`${environment.backendUrl}/api/users`, payload)
+      );
+      if (res?.ok && res.user && this.currentUser()) {
+        this.ensureContactInList(res.user);
+      }
+      return res;
+    } catch (err: unknown) {
+      const httpErr = err as { error?: CreateUserResponse };
+      return httpErr?.error || { ok: false, error: 'Could not reach backend server.' };
+    }
+  }
+
+  openUserTab(username: string): void {
+    if (typeof window === 'undefined') return;
+    const me = this.currentUser();
+    const url = new URL(window.location.href);
+    url.search = '';
+    url.searchParams.set('user', username);
+    if (me?.username && me.username !== username) {
+      url.searchParams.set('chatWith', me.username);
+    }
+    window.open(url.toString(), '_blank', 'noopener');
+  }
+
+  private ensureContactInList(user: UserProfile): void {
+    const me = this.currentUser();
+    if (!me || user.id === me.id) return;
+    this.contacts.update((list) => {
+      if (list.some((c) => c.id === user.id)) return list;
+      return this.sortContacts([...list, { ...user, lastMessage: null, unreadCount: 0 }]);
+    });
+  }
+
+  updateProfile(displayName: string, about: string): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (!this.socket?.connected) {
+        resolve(false);
+        return;
+      }
+      this.socket.emit('user:update-profile', { displayName, about }, (res: AuthResponse) => {
+        if (res?.ok && res.user) {
+          this.currentUser.set(res.user);
+          this.persistSession({
+            username: res.user.username,
+            displayName: res.user.displayName,
+            about: res.user.about,
+          });
+          resolve(true);
+        } else {
+          resolve(false);
+        }
+      });
+    });
+  }
+
+  private mergeIncomingUsers(allUsers: UserProfile[]): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const existingMap = new Map(this.contacts().map((c) => [c.id, c]));
+    const updatedMe = allUsers.find((u) => u.id === me.id);
+    if (updatedMe) {
+      this.currentUser.set(updatedMe);
+    }
+
+    const merged: ContactSummary[] = allUsers
+      .filter((u) => u.id !== me.id)
+      .map((u) => {
+        const prev = existingMap.get(u.id);
+        return {
+          ...u,
+          lastMessage: prev?.lastMessage ?? null,
+          unreadCount: prev?.unreadCount ?? 0,
+        };
+      });
+
+    this.contacts.set(this.sortContacts(merged));
+  }
+
+  private handleIncomingMessage(message: ChatMessage): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const activePeer = this.activePeerId();
+    const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
+    const isForActiveChat = activeConvId === message.conversationId;
+
+    if (isForActiveChat) {
+      this.messages.update((list) =>
+        list.some((m) => m.id === message.id) ? list : [...list, message]
+      );
+      if (message.senderId !== me.id && activePeer) {
+        this.markConversationAsRead(activePeer);
+      }
+    } else if (message.senderId !== me.id) {
+      this.playIncomingTone();
+    }
+
+    // Determine which contact row owns this conversation
+    const participants = message.conversationId.split(':');
+    const peerId = participants.find((id) => id !== me.id);
+    if (!peerId) return;
+
+    this.contacts.update((list) => {
+      const updated = list.map((contact) => {
+        if (contact.id !== peerId) return contact;
+        const shouldIncrementUnread = !isForActiveChat && message.senderId !== me.id;
+        return {
+          ...contact,
+          lastMessage: message,
+          unreadCount: shouldIncrementUnread ? (contact.unreadCount || 0) + 1 : isForActiveChat ? 0 : contact.unreadCount || 0,
+        };
+      });
+      return this.sortContacts(updated);
+    });
+  }
+
+  private handleStatusBulk(payload: {
+    conversationId: string;
+    messageIds: string[];
+    status: 'delivered' | 'read';
+    readBy?: string;
+  }): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const idSet = new Set(payload.messageIds);
+    const activePeer = this.activePeerId();
+    const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
+
+    if (activeConvId === payload.conversationId) {
+      this.messages.update((list) =>
+        list.map((msg) => (idSet.has(msg.id) ? { ...msg, status: payload.status } : msg))
+      );
+    }
+
+    const peerId = payload.conversationId.split(':').find((id) => id !== me.id);
+    if (!peerId) return;
+
+    this.contacts.update((list) =>
+      list.map((c) => {
+        if (c.id !== peerId) return c;
+        const nextLast =
+          c.lastMessage && idSet.has(c.lastMessage.id)
+            ? { ...c.lastMessage, status: payload.status }
+            : c.lastMessage;
+        const nextUnread = payload.readBy === me.id ? 0 : c.unreadCount;
+        return { ...c, lastMessage: nextLast, unreadCount: nextUnread };
+      })
+    );
+  }
+
+  private handleMessageUpdated(updated: ChatMessage): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const activePeer = this.activePeerId();
+    const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
+    if (activeConvId === updated.conversationId) {
+      this.messages.update((list) => list.map((m) => (m.id === updated.id ? updated : m)));
+    }
+
+    this.contacts.update((list) =>
+      list.map((c) => (c.lastMessage?.id === updated.id ? { ...c, lastMessage: updated } : c))
+    );
+  }
+
+  private handleChatCleared(conversationId: string): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const activePeer = this.activePeerId();
+    const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
+    if (activeConvId === conversationId) {
+      this.messages.set([]);
+    }
+
+    const peerId = conversationId.split(':').find((id) => id !== me.id);
+    if (!peerId) return;
+
+    this.contacts.update((list) =>
+      list.map((c) => (c.id === peerId ? { ...c, lastMessage: null, unreadCount: 0 } : c))
+    );
+  }
+
+  private handleTypingUpdate(payload: {
+    userId: string;
+    peerId?: string;
+    conversationId?: string;
+    isTyping: boolean;
+  }): void {
+    const me = this.currentUser();
+    if (!me) return;
+
+    const convId =
+      payload.conversationId ||
+      (payload.peerId ? buildConversationId(payload.userId, payload.peerId) : buildConversationId(me.id, payload.userId));
+
+    const label = payload.userId === 'whatsbot' ? 'WhatsBot AI is typing...' : 'typing...';
+
+    this.typingByConversation.update((map) => {
+      const next = { ...map };
+      if (payload.isTyping) {
+        next[convId] = label;
+      } else {
+        delete next[convId];
+      }
+      return next;
+    });
+  }
+
+  private sortContacts(list: ContactSummary[]): ContactSummary[] {
+    return [...list].sort((a, b) => {
+      const aTime = a.lastMessage ? Date.parse(a.lastMessage.createdAt) : a.isBot ? Number.MAX_SAFE_INTEGER : 0;
+      const bTime = b.lastMessage ? Date.parse(b.lastMessage.createdAt) : b.isBot ? Number.MAX_SAFE_INTEGER : 0;
+      if (bTime !== aTime) return bTime - aTime;
+      if (a.isBot !== b.isBot) return a.isBot ? -1 : 1;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.displayName.localeCompare(b.displayName);
+    });
+  }
+
+  private playIncomingTone(): void {
+    if (!this.soundEnabled() || typeof window === 'undefined') return;
+    try {
+      const AudioContextCtor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioContextCtor) return;
+      if (!this.audioCtx) {
+        this.audioCtx = new AudioContextCtor();
+      }
+      if (this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume();
+      }
+      const osc = this.audioCtx.createOscillator();
+      const gain = this.audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(660, this.audioCtx.currentTime);
+      osc.frequency.exponentialRampToValueAtTime(880, this.audioCtx.currentTime + 0.08);
+      gain.gain.setValueAtTime(0.05, this.audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, this.audioCtx.currentTime + 0.16);
+      osc.connect(gain);
+      gain.connect(this.audioCtx.destination);
+      osc.start();
+      osc.stop(this.audioCtx.currentTime + 0.17);
+    } catch {
+      // Audio playback blocked prior to user gesture; safe to ignore
+    }
+  }
+}

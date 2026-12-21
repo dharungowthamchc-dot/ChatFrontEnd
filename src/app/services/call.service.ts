@@ -1,0 +1,605 @@
+import { Injectable, OnDestroy, computed, inject, signal } from '@angular/core';
+import { Subscription } from 'rxjs';
+import { ChatService } from './chat.service';
+import { UserProfile } from '../models/chat.models';
+import { environment } from '../../environments/environment';
+
+export type CallPhase = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'active';
+export type CallType = 'video' | 'audio';
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ],
+};
+
+@Injectable({
+  providedIn: 'root',
+})
+export class CallService implements OnDestroy {
+  private readonly chat = inject(ChatService);
+  private readonly sub: Subscription;
+
+  private pc: RTCPeerConnection | null = null;
+  private pendingCandidates: RTCIceCandidateInit[] = [];
+  private durationInterval: ReturnType<typeof setInterval> | null = null;
+  private ringtoneInterval: ReturnType<typeof setInterval> | null = null;
+  private ringTimeout: ReturnType<typeof setTimeout> | null = null;
+  private errorTimeout: ReturnType<typeof setTimeout> | null = null;
+  private audioCtx: AudioContext | null = null;
+  private screenStream: MediaStream | null = null;
+
+  readonly phase = signal<CallPhase>('idle');
+  readonly callId = signal<string | null>(null);
+  readonly callType = signal<CallType>('video');
+  readonly peer = signal<UserProfile | null>(null);
+  readonly localStream = signal<MediaStream | null>(null);
+  readonly remoteStream = signal<MediaStream | null>(null);
+  readonly micEnabled = signal<boolean>(true);
+  readonly cameraEnabled = signal<boolean>(true);
+  readonly screenSharing = signal<boolean>(false);
+  readonly remoteVideoEnabled = signal<boolean>(true);
+  readonly remoteAudioEnabled = signal<boolean>(true);
+  readonly mediaNotice = signal<string | null>(null);
+  readonly callError = signal<string | null>(null);
+  readonly elapsedSeconds = signal<number>(0);
+
+  readonly isSecureContext = typeof window !== 'undefined' ? window.isSecureContext : true;
+  readonly isHttpOrigin =
+    typeof window !== 'undefined' ? window.location.protocol === 'http:' : false;
+  readonly httpsSwitchUrl = environment.backendUrl.startsWith('https://')
+    ? environment.backendUrl
+    : typeof window !== 'undefined'
+      ? `https://${window.location.hostname}:3443${window.location.pathname}${window.location.search}`
+      : 'https://localhost:3443';
+  readonly caDownloadUrl = `${environment.backendUrl}/api/ssl-ca`;
+
+  readonly formattedDuration = computed<string>(() => {
+    const total = this.elapsedSeconds();
+    const mins = String(Math.floor(total / 60)).padStart(2, '0');
+    const secs = String(total % 60).padStart(2, '0');
+    return `${mins}:${secs}`;
+  });
+
+  constructor() {
+    this.sub = this.chat.callSignal$.subscribe(({ event, payload }) => {
+      void this.handleSignal(event, payload);
+    });
+  }
+
+  ngOnDestroy(): void {
+    this.sub.unsubscribe();
+    this.cleanupCallState();
+  }
+
+  async startCall(targetPeer: UserProfile, type: CallType): Promise<void> {
+    if (this.phase() !== 'idle') {
+      this.showError('Already in a call.');
+      return;
+    }
+    if (targetPeer.isBot) {
+      this.showError('WhatsBot AI supports text chat only.');
+      return;
+    }
+    if (!targetPeer.online) {
+      this.showError(`${targetPeer.displayName} is currently offline.`);
+      return;
+    }
+
+    this.callError.set(null);
+    this.mediaNotice.set(null);
+    this.callType.set(type);
+    this.peer.set(targetPeer);
+    this.remoteVideoEnabled.set(type === 'video');
+    this.remoteAudioEnabled.set(true);
+    this.phase.set('outgoing');
+
+    const media = await this.acquireLocalMedia(type === 'video');
+    if (this.phase() !== 'outgoing') {
+      this.stopStream(media);
+      return;
+    }
+    this.localStream.set(media);
+
+    const sent = this.chat.emitCallSignal<{ ok: boolean; callId?: string; error?: string }>(
+      'call:invite',
+      { targetUserId: targetPeer.id, callType: type },
+      (res) => {
+        if (!res?.ok || !res.callId) {
+          this.showError(res?.error || 'Unable to start call.');
+          this.cleanupCallState();
+          return;
+        }
+        this.callId.set(res.callId);
+        this.startRingtone('outgoing');
+        this.ringTimeout = setTimeout(() => {
+          if (this.phase() === 'outgoing') {
+            this.endCall('missed');
+          }
+        }, 45000);
+      }
+    );
+
+    if (!sent) {
+      this.showError('Not connected to server.');
+      this.cleanupCallState();
+    }
+  }
+
+  async acceptIncomingCall(): Promise<void> {
+    const activeId = this.callId();
+    if (!activeId || this.phase() !== 'incoming') return;
+
+    this.stopRingtone();
+    this.phase.set('connecting');
+
+    const wantVideo = this.callType() === 'video';
+    const media = await this.acquireLocalMedia(wantVideo);
+    if (this.phase() !== 'connecting') {
+      this.stopStream(media);
+      return;
+    }
+    this.localStream.set(media);
+    this.createPeerConnection(activeId, false);
+
+    this.chat.emitCallSignal<{ ok: boolean; error?: string }>(
+      'call:accept',
+      { callId: activeId },
+      (res) => {
+        if (!res?.ok) {
+          this.showError(res?.error || 'Call ended.');
+          this.cleanupCallState();
+          return;
+        }
+        this.syncMediaState();
+      }
+    );
+  }
+
+  declineIncomingCall(): void {
+    this.endCall('declined');
+  }
+
+  endCall(reason = 'ended'): void {
+    const activeId = this.callId();
+    if (activeId) {
+      this.chat.emitCallSignal('call:end', { callId: activeId, reason });
+    }
+    this.cleanupCallState();
+  }
+
+  toggleMic(): void {
+    const stream = this.localStream();
+    const next = !this.micEnabled();
+    if (stream) {
+      for (const track of stream.getAudioTracks()) {
+        track.enabled = next;
+      }
+    }
+    this.micEnabled.set(next);
+    this.syncMediaState();
+  }
+
+  toggleCamera(): void {
+    const stream = this.localStream();
+    if (!stream || stream.getVideoTracks().length === 0) return;
+    const next = !this.cameraEnabled();
+    for (const track of stream.getVideoTracks()) {
+      track.enabled = next;
+    }
+    this.cameraEnabled.set(next);
+    this.syncMediaState();
+  }
+
+  async toggleScreenShare(): Promise<void> {
+    if (this.screenSharing()) {
+      await this.stopScreenShare();
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia || !this.pc) {
+      this.mediaNotice.set('Screen sharing requires HTTPS or localhost.');
+      return;
+    }
+
+    try {
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const screenTrack = display.getVideoTracks()[0];
+      if (!screenTrack) return;
+
+      this.screenStream = display;
+      const videoTransceiver = this.pc
+        .getTransceivers()
+        .find((t) => t.sender.track?.kind === 'video' || t.receiver.track?.kind === 'video');
+      if (videoTransceiver) {
+        const needsRenegotiation = videoTransceiver.direction === 'recvonly';
+        if (needsRenegotiation) {
+          videoTransceiver.direction = 'sendrecv';
+        }
+        await videoTransceiver.sender.replaceTrack(screenTrack);
+        if (needsRenegotiation && this.callId()) {
+          const offer = await this.pc.createOffer();
+          await this.pc.setLocalDescription(offer);
+          this.chat.emitCallSignal('call:offer', { callId: this.callId(), sdp: offer });
+        }
+      } else {
+        this.pc.addTrack(screenTrack, display);
+      }
+
+      this.screenSharing.set(true);
+      this.cameraEnabled.set(true);
+      this.syncMediaState();
+
+      screenTrack.onended = () => {
+        void this.stopScreenShare();
+      };
+    } catch {
+      // User cancelled screen share prompt
+    }
+  }
+
+  private async stopScreenShare(): Promise<void> {
+    if (!this.screenSharing()) return;
+    this.stopStream(this.screenStream);
+    this.screenStream = null;
+    this.screenSharing.set(false);
+
+    const camTrack = this.localStream()?.getVideoTracks()[0] ?? null;
+    const videoSender = this.pc?.getSenders().find((s) => s.track?.kind === 'video');
+    if (videoSender) {
+      await videoSender.replaceTrack(camTrack);
+    }
+    this.cameraEnabled.set(Boolean(camTrack?.enabled));
+    this.syncMediaState();
+  }
+
+  private async handleSignal(event: string, payload: unknown): Promise<void> {
+    if (event === 'local:logout') {
+      this.endCall('ended');
+      return;
+    }
+
+    const data = payload as Record<string, unknown>;
+
+    if (event === 'call:incoming') {
+      const incomingId = String(data['callId'] || '');
+      const fromUser = data['fromUser'] as UserProfile | undefined;
+      const type = (data['callType'] === 'audio' ? 'audio' : 'video') as CallType;
+
+      if (this.phase() !== 'idle') {
+        this.chat.emitCallSignal('call:end', { callId: incomingId, reason: 'busy' });
+        return;
+      }
+
+      this.callError.set(null);
+      this.mediaNotice.set(null);
+      this.callId.set(incomingId);
+      this.callType.set(type);
+      this.peer.set(fromUser || null);
+      this.remoteVideoEnabled.set(type === 'video');
+      this.remoteAudioEnabled.set(true);
+      this.phase.set('incoming');
+      this.startRingtone('incoming');
+      return;
+    }
+
+    if (event === 'call:sync-close') {
+      if (this.phase() === 'incoming' && this.callId() === String(data['callId'] || '')) {
+        this.cleanupCallState();
+      }
+      return;
+    }
+
+    if (event === 'call:accepted') {
+      const activeId = this.callId();
+      if (!activeId || activeId !== String(data['callId'] || '') || this.phase() !== 'outgoing') return;
+      this.stopRingtone();
+      if (this.ringTimeout) {
+        clearTimeout(this.ringTimeout);
+        this.ringTimeout = null;
+      }
+      this.phase.set('connecting');
+      const pc = this.createPeerConnection(activeId, true);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.chat.emitCallSignal('call:offer', { callId: activeId, sdp: offer });
+      this.syncMediaState();
+      return;
+    }
+
+    if (event === 'call:offer') {
+      const activeId = this.callId();
+      if (!activeId || activeId !== String(data['callId'] || '')) return;
+      const pc = this.pc ?? this.createPeerConnection(activeId, false);
+      const sdp = data['sdp'] as RTCSessionDescriptionInit;
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      await this.drainIceCandidates();
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      this.chat.emitCallSignal('call:answer', { callId: activeId, sdp: answer });
+      this.markCallActive();
+      return;
+    }
+
+    if (event === 'call:answer') {
+      const activeId = this.callId();
+      if (!activeId || activeId !== String(data['callId'] || '') || !this.pc) return;
+      const sdp = data['sdp'] as RTCSessionDescriptionInit;
+      await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      await this.drainIceCandidates();
+      this.markCallActive();
+      return;
+    }
+
+    if (event === 'call:ice-candidate') {
+      const activeId = this.callId();
+      if (!activeId || activeId !== String(data['callId'] || '')) return;
+      const candidate = data['candidate'] as RTCIceCandidateInit | undefined;
+      if (!candidate) return;
+      if (this.pc && this.pc.remoteDescription) {
+        await this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => undefined);
+      } else {
+        this.pendingCandidates.push(candidate);
+      }
+      return;
+    }
+
+    if (event === 'call:media-state') {
+      if (this.callId() !== String(data['callId'] || '')) return;
+      this.remoteVideoEnabled.set(Boolean(data['videoEnabled']));
+      this.remoteAudioEnabled.set(Boolean(data['audioEnabled']));
+      return;
+    }
+
+    if (event === 'call:ended') {
+      if (this.callId() !== String(data['callId'] || '')) return;
+      const reason = String(data['reason'] || 'ended');
+      if (reason === 'declined') {
+        this.showError(`${this.peer()?.displayName || 'User'} declined the call.`);
+      } else if (reason === 'busy') {
+        this.showError(`${this.peer()?.displayName || 'User'} is busy.`);
+      }
+      this.cleanupCallState();
+    }
+  }
+
+  private createPeerConnection(callId: string, isOfferer: boolean): RTCPeerConnection {
+    if (this.pc) {
+      this.pc.close();
+    }
+
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const remote = new MediaStream();
+    this.remoteStream.set(remote);
+
+    const local = this.localStream();
+    if (local) {
+      for (const track of local.getTracks()) {
+        pc.addTrack(track, local);
+      }
+    }
+
+    if (isOfferer) {
+      const hasAudio = Boolean(local?.getAudioTracks().length);
+      const hasVideo = Boolean(local?.getVideoTracks().length);
+      if (!hasAudio) {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+      if (this.callType() === 'video' && !hasVideo) {
+        pc.addTransceiver('video', { direction: 'recvonly' });
+      }
+    }
+
+    pc.ontrack = (ev) => {
+      const tracks = ev.streams?.[0]?.getTracks() ?? [ev.track];
+      for (const t of tracks) {
+        if (!remote.getTracks().some((existing) => existing.id === t.id)) {
+          remote.addTrack(t);
+        }
+      }
+      this.remoteStream.set(new MediaStream(remote.getTracks()));
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        this.chat.emitCallSignal('call:ice-candidate', {
+          callId,
+          candidate: ev.candidate.toJSON(),
+        });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'connected') {
+        this.markCallActive();
+      } else if (pc.connectionState === 'failed') {
+        this.showError('WebRTC media connection failed.');
+        this.endCall('ended');
+      }
+    };
+
+    this.pc = pc;
+    return pc;
+  }
+
+  private async drainIceCandidates(): Promise<void> {
+    if (!this.pc) return;
+    const queued = this.pendingCandidates;
+    this.pendingCandidates = [];
+    for (const candidate of queued) {
+      await this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => undefined);
+    }
+  }
+
+  private markCallActive(): void {
+    if (this.phase() === 'active') return;
+    this.phase.set('active');
+    this.elapsedSeconds.set(0);
+    if (!this.durationInterval) {
+      this.durationInterval = setInterval(() => {
+        this.elapsedSeconds.update((s) => s + 1);
+      }, 1000);
+    }
+  }
+
+  private syncMediaState(): void {
+    const activeId = this.callId();
+    if (!activeId) return;
+    this.chat.emitCallSignal('call:media-state', {
+      callId: activeId,
+      videoEnabled: this.cameraEnabled() || this.screenSharing(),
+      audioEnabled: this.micEnabled(),
+    });
+  }
+
+  private async acquireLocalMedia(wantVideo: boolean): Promise<MediaStream | null> {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      this.mediaNotice.set(
+        this.isHttpOrigin
+          ? `Browser blocked camera/mic on plain HTTP. Switch to HTTPS (${this.httpsSwitchUrl}) for audio & video.`
+          : 'Camera/mic unavailable in this browser context. Check site permissions and reload.'
+      );
+      this.micEnabled.set(false);
+      this.cameraEnabled.set(false);
+      return null;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: wantVideo ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false,
+        audio: true,
+      });
+      this.micEnabled.set(stream.getAudioTracks().length > 0);
+      this.cameraEnabled.set(wantVideo && stream.getVideoTracks().length > 0);
+      return stream;
+    } catch (err: unknown) {
+      const errName = (err as { name?: string })?.name || '';
+      if (wantVideo) {
+        try {
+          const audioOnly = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          this.mediaNotice.set('Camera unavailable or busy — continuing with audio only.');
+          this.micEnabled.set(true);
+          this.cameraEnabled.set(false);
+          return audioOnly;
+        } catch {
+          try {
+            const videoOnly = await navigator.mediaDevices.getUserMedia({
+              video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+            this.mediaNotice.set('Microphone unavailable — continuing with video only.');
+            this.micEnabled.set(false);
+            this.cameraEnabled.set(true);
+            return videoOnly;
+          } catch {
+            // Fall through to receive-only
+          }
+        }
+      }
+      if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+        this.mediaNotice.set(
+          'Browser blocked camera/mic — allow site permissions and install the Local CA cert so HTTPS shows Secure.'
+        );
+      } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
+        this.mediaNotice.set(
+          'No physical microphone or camera detected on this device — joined in receive-only mode.'
+        );
+      } else {
+        this.mediaNotice.set('No camera or microphone accessible — joined in receive-only mode.');
+      }
+      this.micEnabled.set(false);
+      this.cameraEnabled.set(false);
+      return null;
+    }
+  }
+
+  private startRingtone(mode: 'incoming' | 'outgoing'): void {
+    this.stopRingtone();
+    const playBeep = () => {
+      if (typeof window === 'undefined') return;
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!this.audioCtx) this.audioCtx = new AudioCtx();
+        if (this.audioCtx.state === 'suspended') {
+          void this.audioCtx.resume();
+        }
+        const now = this.audioCtx.currentTime;
+        const osc = this.audioCtx.createOscillator();
+        const gain = this.audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(mode === 'incoming' ? 587 : 440, now);
+        if (mode === 'incoming') {
+          osc.frequency.setValueAtTime(784, now + 0.16);
+        }
+        gain.gain.setValueAtTime(0.04, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+        osc.connect(gain);
+        gain.connect(this.audioCtx.destination);
+        osc.start(now);
+        osc.stop(now + 0.36);
+      } catch {
+        // Ignore audio blocked errors
+      }
+    };
+
+    playBeep();
+    this.ringtoneInterval = setInterval(playBeep, 2000);
+  }
+
+  private stopRingtone(): void {
+    if (this.ringtoneInterval) {
+      clearInterval(this.ringtoneInterval);
+      this.ringtoneInterval = null;
+    }
+  }
+
+  private stopStream(stream: MediaStream | null): void {
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      track.stop();
+    }
+  }
+
+  private showError(msg: string): void {
+    this.callError.set(msg);
+    if (this.errorTimeout) clearTimeout(this.errorTimeout);
+    this.errorTimeout = setTimeout(() => {
+      this.callError.set(null);
+    }, 4500);
+  }
+
+  private cleanupCallState(): void {
+    this.stopRingtone();
+    if (this.ringTimeout) {
+      clearTimeout(this.ringTimeout);
+      this.ringTimeout = null;
+    }
+    if (this.durationInterval) {
+      clearInterval(this.durationInterval);
+      this.durationInterval = null;
+    }
+    if (this.pc) {
+      this.pc.close();
+      this.pc = null;
+    }
+    this.pendingCandidates = [];
+    this.stopStream(this.screenStream);
+    this.screenStream = null;
+    this.stopStream(this.localStream());
+    this.stopStream(this.remoteStream());
+
+    this.phase.set('idle');
+    this.callId.set(null);
+    this.peer.set(null);
+    this.localStream.set(null);
+    this.remoteStream.set(null);
+    this.screenSharing.set(false);
+    this.micEnabled.set(true);
+    this.cameraEnabled.set(true);
+    this.elapsedSeconds.set(0);
+    this.mediaNotice.set(null);
+  }
+}

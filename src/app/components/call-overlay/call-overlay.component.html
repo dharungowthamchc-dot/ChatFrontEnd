@@ -1,0 +1,212 @@
+@if (call.callError(); as err) {
+  <div class="call-toast" role="alert">
+    <span>{{ err }}</span>
+  </div>
+}
+
+@if (call.phase() !== 'idle') {
+  @if (call.phase() === 'incoming') {
+    <div class="incoming-backdrop" role="dialog" aria-modal="true" aria-label="Incoming call">
+      <div class="incoming-card">
+        <div class="pulse-ring">
+          <span class="avatar-circle lg" [style.background]="call.peer()?.avatarColor || '#00a884'">
+            {{ getInitials(call.peer()?.displayName || '?') }}
+          </span>
+        </div>
+
+        <span class="call-kind-tag">
+          {{ call.callType() === 'video' ? '📹 Incoming WhatsChat Video Call' : '📞 Incoming Voice Call' }}
+        </span>
+        <h2>{{ call.peer()?.displayName || 'Unknown User' }}</h2>
+        <p>&#64;{{ call.peer()?.username }}</p>
+
+        <div class="incoming-actions">
+          <button
+            type="button"
+            class="call-circle-btn decline"
+            (click)="call.declineIncomingCall()"
+            title="Decline"
+            aria-label="Decline call"
+          >
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.68-1.36-2.66-1.85a.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            class="call-circle-btn accept"
+            (click)="call.acceptIncomingCall()"
+            title="Accept"
+            aria-label="Accept call"
+          >
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2">
+              @if (call.callType() === 'video') {
+                <polygon points="23 7 16 12 23 17 23 7"/>
+                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+              } @else {
+                <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.12.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.58 2.81.7A2 2 0 0 1 22 16.92z"/>
+              }
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  } @else {
+    <div class="call-stage" role="dialog" aria-modal="true" aria-label="Active call">
+      <header class="stage-topbar">
+        <div class="stage-peer">
+          <strong>{{ call.peer()?.displayName || 'Call' }}</strong>
+          <span>
+            @if (call.phase() === 'outgoing') {
+              Ringing...
+            } @else if (call.phase() === 'connecting') {
+              Connecting media...
+            } @else {
+              {{ call.formattedDuration() }}
+            }
+          </span>
+        </div>
+
+        @if (!call.remoteAudioEnabled()) {
+          <span class="remote-badge">Peer muted</span>
+        }
+      </header>
+
+      @if (call.mediaNotice(); as notice) {
+        <div class="media-notice">
+          <span>{{ notice }}</span>
+          @if (call.isHttpOrigin) {
+            <a class="notice-link" [href]="call.httpsSwitchUrl">Open HTTPS</a>
+          } @else {
+            <a class="notice-link" [href]="call.caDownloadUrl" download="whatschat-ca.crt">
+              Download Local CA Cert
+            </a>
+          }
+        </div>
+      }
+
+      <div class="video-grid">
+        <video
+          #remoteVideo
+          class="remote-video"
+          [class.hidden]="call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteStream()?.getVideoTracks()?.length"
+          autoplay
+          playsinline
+        ></video>
+
+        @if (call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteStream()?.getVideoTracks()?.length) {
+          <div class="remote-placeholder">
+            <span class="avatar-circle xl" [style.background]="call.peer()?.avatarColor || '#00a884'">
+              {{ getInitials(call.peer()?.displayName || '?') }}
+            </span>
+            <h3>{{ call.peer()?.displayName }}</h3>
+            <p>
+              @if (call.phase() === 'outgoing') {
+                Calling via Socket.IO + WebRTC...
+              } @else if (call.phase() === 'connecting') {
+                Establishing peer-to-peer stream...
+              } @else if (call.callType() === 'audio') {
+                Voice call connected • {{ call.formattedDuration() }}
+              } @else {
+                Camera paused
+              }
+            </p>
+          </div>
+        }
+
+        <div class="local-pip" [class.hidden]="!call.localStream()?.getVideoTracks()?.length">
+          <video
+            #localVideo
+            [class.mirrored]="!call.screenSharing()"
+            autoplay
+            playsinline
+            muted
+          ></video>
+          @if (!call.cameraEnabled() && !call.screenSharing()) {
+            <div class="pip-off">Camera off</div>
+          }
+        </div>
+      </div>
+
+      <footer class="stage-controls">
+        <button
+          type="button"
+          class="ctrl-btn"
+          [class.muted]="!call.micEnabled()"
+          (click)="call.toggleMic()"
+          [title]="call.micEnabled() ? 'Mute microphone' : 'Unmute microphone'"
+          aria-label="Toggle microphone"
+        >
+          @if (call.micEnabled()) {
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" y1="19" x2="12" y2="23"/>
+              <line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+          } @else {
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="1" y1="1" x2="23" y2="23"/>
+              <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"/>
+              <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"/>
+              <line x1="12" y1="19" x2="12" y2="23"/>
+              <line x1="8" y1="23" x2="16" y2="23"/>
+            </svg>
+          }
+        </button>
+
+        @if (call.callType() === 'video') {
+          <button
+            type="button"
+            class="ctrl-btn"
+            [class.muted]="!call.cameraEnabled()"
+            [disabled]="!call.localStream()?.getVideoTracks()?.length"
+            (click)="call.toggleCamera()"
+            [title]="call.cameraEnabled() ? 'Turn camera off' : 'Turn camera on'"
+            aria-label="Toggle camera"
+          >
+            @if (call.cameraEnabled()) {
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+                <polygon points="23 7 16 12 23 17 23 7"/>
+                <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+              </svg>
+            } @else {
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M16 16v1a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h2m5.66 0H14a2 2 0 0 1 2 2v3.34l1 1L23 7v10"/>
+                <line x1="1" y1="1" x2="23" y2="23"/>
+              </svg>
+            }
+          </button>
+
+          <button
+            type="button"
+            class="ctrl-btn"
+            [class.active-share]="call.screenSharing()"
+            (click)="call.toggleScreenShare()"
+            [title]="call.screenSharing() ? 'Stop screen share' : 'Share screen'"
+            aria-label="Toggle screen share"
+          >
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"/>
+              <line x1="8" y1="21" x2="16" y2="21"/>
+              <line x1="12" y1="17" x2="12" y2="21"/>
+            </svg>
+          </button>
+        }
+
+        <button
+          type="button"
+          class="ctrl-btn end"
+          (click)="call.endCall('ended')"
+          title="End call"
+          aria-label="End call"
+        >
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+            <path d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1-.29-.7c0-.28.11-.53.29-.71C3.34 8.78 7.46 7 12 7s8.66 1.78 11.71 4.67c.18.18.29.43.29.71 0 .28-.11.53-.29.71l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.68-1.36-2.66-1.85a.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"/>
+          </svg>
+        </button>
+      </footer>
+    </div>
+  }
+}
