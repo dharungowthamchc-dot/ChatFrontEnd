@@ -482,6 +482,65 @@ textarea {
   }
 }
 
+.mobile-only-action {
+  display: none;
+}
+
+.header-dropdown {
+  position: absolute;
+  top: 44px;
+  right: 0;
+  min-width: 185px;
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--wa-bg-panel);
+  border: 1px solid var(--wa-border);
+  box-shadow: var(--wa-shadow);
+  display: flex;
+  flex-direction: column;
+  z-index: 40;
+
+  button {
+    width: 100%;
+    padding: 9px 12px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    text-align: left;
+    font-size: 13px;
+    cursor: pointer;
+
+    &:hover {
+      background: var(--wa-bg-hover);
+    }
+
+    &.danger {
+      color: var(--wa-danger);
+    }
+  }
+}
+
+@media (max-width: 640px) {
+  .desktop-only-action {
+    display: none;
+  }
+
+  .mobile-only-action {
+    display: inline-flex;
+  }
+
+  .icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .avatar-circle.sm {
+    width: 36px;
+    height: 36px;
+    font-size: 13px;
+  }
+}
+
 .lightbox {
   position: fixed;
   inset: 0;

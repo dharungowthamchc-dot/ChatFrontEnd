@@ -77,7 +77,7 @@
 
           <button
             type="button"
-            class="header-tab-btn"
+            class="header-tab-btn desktop-only-action"
             (click)="chat.openUserTab(peer.username)"
             title="Open a second browser tab signed in as this user to test live chat"
           >
@@ -87,7 +87,7 @@
 
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn desktop-only-action"
           (click)="toggleSearch()"
           title="Search messages"
           aria-label="Search messages"
@@ -100,7 +100,7 @@
 
         <button
           type="button"
-          class="icon-btn"
+          class="icon-btn desktop-only-action"
           (click)="clearChat()"
           title="Clear conversation"
           aria-label="Clear conversation"
@@ -112,6 +112,46 @@
             <path d="M14 11v6"/>
           </svg>
         </button>
+
+        <button
+          type="button"
+          class="icon-btn mobile-only-action"
+          (click)="toggleHeaderMenu()"
+          title="More options"
+          aria-label="More chat options"
+          [attr.aria-expanded]="showHeaderMenu()"
+        >
+          <svg viewBox="0 0 24 24" width="19" height="19" fill="currentColor">
+            <circle cx="12" cy="5" r="1.8"/>
+            <circle cx="12" cy="12" r="1.8"/>
+            <circle cx="12" cy="19" r="1.8"/>
+          </svg>
+        </button>
+
+        @if (showHeaderMenu()) {
+          <div class="header-dropdown" role="menu">
+            <button type="button" role="menuitem" (click)="toggleSearch()">
+              Search messages
+            </button>
+            @if (!peer.isBot) {
+              <button
+                type="button"
+                role="menuitem"
+                (click)="showHeaderMenu.set(false); chat.openUserTab(peer.username)"
+              >
+                Open Tab as &#64;{{ peer.username }}
+              </button>
+            }
+            <button
+              type="button"
+              role="menuitem"
+              class="danger"
+              (click)="showHeaderMenu.set(false); clearChat()"
+            >
+              Clear conversation
+            </button>
+          </div>
+        }
       </div>
     </header>
 

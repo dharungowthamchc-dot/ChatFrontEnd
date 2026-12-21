@@ -49,6 +49,7 @@ export class ChatWindowComponent implements OnDestroy {
   readonly attachmentError = signal<string | null>(null);
   readonly showEmojiPicker = signal(false);
   readonly showInChatSearch = signal(false);
+  readonly showHeaderMenu = signal(false);
   readonly inChatQuery = signal('');
   readonly lightboxImage = signal<string | null>(null);
   readonly isRecording = signal(false);
@@ -76,6 +77,7 @@ export class ChatWindowComponent implements OnDestroy {
       this.chat.messages();
       this.chat.activeTypingLabel();
       this.chat.activePeerId();
+      this.showHeaderMenu.set(false);
       setTimeout(() => this.scrollToBottom(), 20);
     });
   }
@@ -319,10 +321,15 @@ export class ChatWindowComponent implements OnDestroy {
   }
 
   toggleSearch(): void {
+    this.showHeaderMenu.set(false);
     this.showInChatSearch.update((v) => !v);
     if (!this.showInChatSearch()) {
       this.inChatQuery.set('');
     }
+  }
+
+  toggleHeaderMenu(): void {
+    this.showHeaderMenu.update((v) => !v);
   }
 
   private scrollToBottom(): void {
