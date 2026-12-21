@@ -15,19 +15,42 @@ export class CallOverlayComponent {
 
   @ViewChild('localVideo') localVideoRef?: ElementRef<HTMLVideoElement>;
   @ViewChild('remoteVideo') remoteVideoRef?: ElementRef<HTMLVideoElement>;
+  @ViewChild('remoteAudio') remoteAudioRef?: ElementRef<HTMLAudioElement>;
 
   constructor() {
     effect(() => {
-      const local = this.call.localStream();
-      const remote = this.call.remoteStream();
+      const localVideo = this.call.localPreviewStream();
+      const remoteVideo = this.call.remoteVideoStream();
+      const remoteAudio = this.call.remoteAudioStream();
       const phase = this.call.phase();
       if (phase === 'idle') return;
       setTimeout(() => {
-        if (this.localVideoRef?.nativeElement && this.localVideoRef.nativeElement.srcObject !== local) {
-          this.localVideoRef.nativeElement.srcObject = local;
+        const localEl = this.localVideoRef?.nativeElement;
+        if (localEl) {
+          // Enforce hard mute so sender's mic never plays back to sender's own speakers
+          localEl.muted = true;
+          localEl.volume = 0;
+          if (localEl.srcObject !== localVideo) {
+            localEl.srcObject = localVideo;
+          }
         }
-        if (this.remoteVideoRef?.nativeElement && this.remoteVideoRef.nativeElement.srcObject !== remote) {
-          this.remoteVideoRef.nativeElement.srcObject = remote;
+        const remoteVideoEl = this.remoteVideoRef?.nativeElement;
+        if (remoteVideoEl) {
+          remoteVideoEl.muted = true;
+          if (remoteVideoEl.srcObject !== remoteVideo) {
+            remoteVideoEl.srcObject = remoteVideo;
+          }
+        }
+        const remoteAudioEl = this.remoteAudioRef?.nativeElement;
+        if (remoteAudioEl) {
+          remoteAudioEl.muted = false;
+          if (remoteAudioEl.srcObject !== remoteAudio) {
+            remoteAudioEl.srcObject = remoteAudio;
+            const playResult = remoteAudioEl.play?.();
+            if (playResult && typeof playResult.catch === 'function') {
+              void playResult.catch(() => undefined);
+            }
+          }
         }
       }, 0);
     });

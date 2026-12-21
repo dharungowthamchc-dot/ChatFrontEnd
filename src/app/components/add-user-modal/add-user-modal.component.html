@@ -3,7 +3,7 @@
     <header class="modal-header">
       <div>
         <h2>Add New User</h2>
-        <p class="modal-subtitle">Create a user contact so you can chat with each other in real time</p>
+        <p class="modal-subtitle">Create a password-protected user contact for live chat</p>
       </div>
       <button type="button" class="icon-btn" (click)="closeModal.emit()" aria-label="Close">
         &times;
@@ -11,18 +11,34 @@
     </header>
 
     <form class="add-user-form" (ngSubmit)="submit(false)">
-      <label class="field">
-        <span>Username / Handle *</span>
-        <input
-          type="text"
-          name="username"
-          placeholder="e.g. priya, rahul, dev_team"
-          [ngModel]="username()"
-          (ngModelChange)="username.set($event)"
-          required
-          autocomplete="off"
-        />
-      </label>
+      <div class="two-col">
+        <label class="field">
+          <span>Username / Handle *</span>
+          <input
+            type="text"
+            name="username"
+            placeholder="e.g. priya, rahul"
+            [ngModel]="username()"
+            (ngModelChange)="username.set($event)"
+            required
+            autocomplete="off"
+          />
+        </label>
+
+        <label class="field">
+          <span>Password * (min 4 chars)</span>
+          <input
+            type="password"
+            name="password"
+            placeholder="Set user password"
+            [ngModel]="password()"
+            (ngModelChange)="password.set($event)"
+            minlength="4"
+            required
+            autocomplete="new-password"
+          />
+        </label>
+      </div>
 
       <label class="field">
         <span>Display Name</span>
@@ -83,16 +99,16 @@
         <button
           type="button"
           class="btn-outline"
-          [disabled]="!username().trim() || submitting()"
+          [disabled]="!username().trim() || password().length < 4 || submitting()"
           (click)="submit(true)"
-          title="Adds user and opens a second browser tab signed in as them"
+          title="Adds user and opens a second browser tab pre-filled for them"
         >
           Add &amp; Open Tab
         </button>
         <button
           type="submit"
           class="btn-primary"
-          [disabled]="!username().trim() || submitting()"
+          [disabled]="!username().trim() || password().length < 4 || submitting()"
         >
           {{ submitting() ? 'Adding...' : 'Add & Chat' }}
         </button>

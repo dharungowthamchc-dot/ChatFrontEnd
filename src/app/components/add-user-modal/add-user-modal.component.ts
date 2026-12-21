@@ -18,6 +18,7 @@ export class AddUserModalComponent implements OnInit {
 
   username = signal('');
   displayName = signal('');
+  password = signal('');
   phone = signal('');
   about = signal('Hey there! I am using WhatsChat.');
   submitting = signal(false);
@@ -33,7 +34,8 @@ export class AddUserModalComponent implements OnInit {
 
   async submit(openInNewTab: boolean): Promise<void> {
     const rawUser = this.username().trim();
-    if (!rawUser || this.submitting()) return;
+    const pwd = this.password();
+    if (!rawUser || pwd.length < 4 || this.submitting()) return;
 
     this.error.set(null);
     this.existingUser.set(null);
@@ -42,6 +44,7 @@ export class AddUserModalComponent implements OnInit {
     const res = await this.chat.createUser({
       username: rawUser,
       displayName: this.displayName().trim() || rawUser,
+      password: pwd,
       phone: this.phone().trim() || undefined,
       about: this.about().trim() || undefined,
     });

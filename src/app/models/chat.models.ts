@@ -7,6 +7,10 @@ export interface UserProfile {
   avatarColor: string;
   isBot: boolean;
   online: boolean;
+  hasPassword?: boolean;
+  hasBiometric?: boolean;
+  biometricCount?: number;
+  requireBiometric?: boolean;
   lastSeen: string;
   createdAt?: string;
 }
@@ -59,6 +63,8 @@ export interface AuthResponse {
   ok: boolean;
   user?: UserProfile;
   contacts?: ContactSummary[];
+  sessionToken?: string;
+  requireBiometric?: boolean;
   error?: string;
 }
 
@@ -66,6 +72,9 @@ export interface LoginPayload {
   username: string;
   displayName?: string;
   about?: string;
+  password?: string;
+  sessionToken?: string;
+  biometricToken?: string;
 }
 
 export interface CreateUserPayload {
@@ -73,6 +82,7 @@ export interface CreateUserPayload {
   displayName?: string;
   phone?: string;
   about?: string;
+  password: string;
 }
 
 export interface CreateUserResponse {

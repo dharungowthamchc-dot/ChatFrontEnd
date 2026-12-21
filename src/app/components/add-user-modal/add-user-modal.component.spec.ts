@@ -40,6 +40,7 @@ describe('AddUserModalComponent', () => {
     const fixture = TestBed.createComponent(AddUserModalComponent);
     fixture.componentInstance.username.set('neha');
     fixture.componentInstance.displayName.set('Neha Verma');
+    fixture.componentInstance.password.set('neha123');
     let closed = false;
     fixture.componentInstance.closeModal.subscribe(() => {
       closed = true;
@@ -48,7 +49,7 @@ describe('AddUserModalComponent', () => {
     await fixture.componentInstance.submit(false);
 
     expect(createSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ username: 'neha', displayName: 'Neha Verma' })
+      expect.objectContaining({ username: 'neha', displayName: 'Neha Verma', password: 'neha123' })
     );
     expect(selectSpy).toHaveBeenCalledWith('neha');
     expect(closed).toBe(true);

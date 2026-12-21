@@ -1,7 +1,7 @@
 <div class="modal-backdrop" (click)="closeModal.emit()">
-  <div class="modal-card" (click)="$event.stopPropagation()" role="dialog" aria-modal="true" aria-label="Edit Profile">
+  <div class="modal-card security-modal" (click)="$event.stopPropagation()" role="dialog" aria-modal="true" aria-label="Edit Profile and Security">
     <header class="modal-header">
-      <h2>Profile</h2>
+      <h2>Profile &amp; Security</h2>
       <button type="button" class="icon-btn" (click)="closeModal.emit()" aria-label="Close">
         &times;
       </button>
@@ -42,12 +42,96 @@
         </label>
 
         <div class="modal-actions">
-          <button type="button" class="btn-secondary" (click)="closeModal.emit()">Cancel</button>
+          <button type="button" class="btn-secondary" (click)="closeModal.emit()">Close</button>
           <button type="submit" class="btn-primary" [disabled]="!displayName().trim() || saving()">
-            {{ saving() ? 'Saving...' : 'Save Changes' }}
+            {{ saving() ? 'Saving...' : 'Save Profile' }}
           </button>
         </div>
       </form>
+
+      <div class="security-panel">
+        <h3>Password &amp; Biometric Verification</h3>
+
+        <div class="security-block">
+          <div class="security-row">
+            <span>Biometric Passkeys</span>
+            <strong>{{ me.hasBiometric ? (me.biometricCount || 1) + ' Enrolled' : 'Not enrolled' }}</strong>
+          </div>
+
+          <div class="security-btns">
+            <button
+              type="button"
+              class="biometric-btn"
+              [disabled]="!chat.biometricSupported() || securityBusy()"
+              (click)="enrollBiometric()"
+            >
+              🪪 {{ me.hasBiometric ? 'Add Another Passkey' : 'Enable Biometric / Fingerprint' }}
+            </button>
+
+            @if (me.hasBiometric) {
+              <button
+                type="button"
+                class="btn-danger-outline"
+                [disabled]="securityBusy()"
+                (click)="removeBiometrics()"
+              >
+                Remove
+              </button>
+            }
+          </div>
+
+          @if (me.hasBiometric) {
+            <label class="check-row">
+              <input
+                type="checkbox"
+                [ngModel]="me.requireBiometric"
+                (ngModelChange)="toggleRequireBiometric($event)"
+                [disabled]="securityBusy()"
+              />
+              <span>Require Password + Biometric verification together (2FA)</span>
+            </label>
+          }
+
+          @if (!chat.biometricSupported()) {
+            <small class="bio-note">
+              Biometric passkeys require localhost or an HTTPS domain (not a raw IP).
+            </small>
+          }
+        </div>
+
+        <div class="security-block">
+          <span class="block-label">Change Password</span>
+          <div class="pwd-change-grid">
+            <input
+              type="password"
+              placeholder="Current password"
+              [ngModel]="currentPassword()"
+              (ngModelChange)="currentPassword.set($event)"
+            />
+            <input
+              type="password"
+              placeholder="New password (min 4)"
+              [ngModel]="newPassword()"
+              (ngModelChange)="newPassword.set($event)"
+            />
+          </div>
+          <button
+            type="button"
+            class="btn-secondary"
+            [disabled]="newPassword().length < 4 || securityBusy()"
+            (click)="updatePassword()"
+          >
+            Update Password
+          </button>
+        </div>
+
+        @if (securityMsg()) {
+          <div class="info-box">{{ securityMsg() }}</div>
+        }
+        @if (securityErr()) {
+          <div class="error-box" role="alert">{{ securityErr() }}</div>
+        }
+      </div>
     }
   </div>
 </div>

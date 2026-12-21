@@ -87,15 +87,18 @@
       }
 
       <div class="video-grid">
+        <audio #remoteAudio autoplay playsinline></audio>
+
         <video
           #remoteVideo
           class="remote-video"
-          [class.hidden]="call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteStream()?.getVideoTracks()?.length"
+          [class.hidden]="call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteVideoStream()"
           autoplay
           playsinline
+          [muted]="true"
         ></video>
 
-        @if (call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteStream()?.getVideoTracks()?.length) {
+        @if (call.callType() === 'audio' || !call.remoteVideoEnabled() || !call.remoteVideoStream()) {
           <div class="remote-placeholder">
             <span class="avatar-circle xl" [style.background]="call.peer()?.avatarColor || '#00a884'">
               {{ getInitials(call.peer()?.displayName || '?') }}
@@ -115,13 +118,13 @@
           </div>
         }
 
-        <div class="local-pip" [class.hidden]="!call.localStream()?.getVideoTracks()?.length">
+        <div class="local-pip" [class.hidden]="!call.localPreviewStream()">
           <video
             #localVideo
             [class.mirrored]="!call.screenSharing()"
             autoplay
             playsinline
-            muted
+            [muted]="true"
           ></video>
           @if (!call.cameraEnabled() && !call.screenSharing()) {
             <div class="pip-off">Camera off</div>

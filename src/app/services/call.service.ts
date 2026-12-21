@@ -14,6 +14,12 @@ const RTC_CONFIG: RTCConfiguration = {
   ],
 };
 
+const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true,
+};
+
 @Injectable({
   providedIn: 'root',
 })
@@ -54,6 +60,35 @@ export class CallService implements OnDestroy {
       ? `https://${window.location.hostname}:3443${window.location.pathname}${window.location.search}`
       : 'https://localhost:3443';
   readonly caDownloadUrl = `${environment.backendUrl}/api/ssl-ca`;
+
+  readonly screenPreviewStream = signal<MediaStream | null>(null);
+
+  /** Video-only stream for local PiP so local microphone audio is never routed to local speakers. */
+  readonly localPreviewStream = computed<MediaStream | null>(() => {
+    if (typeof MediaStream === 'undefined') return null;
+    const source = this.screenPreviewStream() || this.localStream();
+    if (!source) return null;
+    const videoTracks = source.getVideoTracks();
+    return videoTracks.length > 0 ? new MediaStream(videoTracks) : null;
+  });
+
+  /** Remote video-only stream for the <video> stage element (kept muted). */
+  readonly remoteVideoStream = computed<MediaStream | null>(() => {
+    if (typeof MediaStream === 'undefined') return null;
+    const remote = this.remoteStream();
+    if (!remote) return null;
+    const videoTracks = remote.getVideoTracks();
+    return videoTracks.length > 0 ? new MediaStream(videoTracks) : null;
+  });
+
+  /** Remote audio-only stream played exclusively on the <audio> element (receiver only). */
+  readonly remoteAudioStream = computed<MediaStream | null>(() => {
+    if (typeof MediaStream === 'undefined') return null;
+    const remote = this.remoteStream();
+    if (!remote) return null;
+    const audioTracks = remote.getAudioTracks();
+    return audioTracks.length > 0 ? new MediaStream(audioTracks) : null;
+  });
 
   readonly formattedDuration = computed<string>(() => {
     const total = this.elapsedSeconds();
@@ -208,6 +243,7 @@ export class CallService implements OnDestroy {
       if (!screenTrack) return;
 
       this.screenStream = display;
+      this.screenPreviewStream.set(display);
       const videoTransceiver = this.pc
         .getTransceivers()
         .find((t) => t.sender.track?.kind === 'video' || t.receiver.track?.kind === 'video');
@@ -242,6 +278,7 @@ export class CallService implements OnDestroy {
     if (!this.screenSharing()) return;
     this.stopStream(this.screenStream);
     this.screenStream = null;
+    this.screenPreviewStream.set(null);
     this.screenSharing.set(false);
 
     const camTrack = this.localStream()?.getVideoTracks()[0] ?? null;
@@ -391,8 +428,15 @@ export class CallService implements OnDestroy {
     }
 
     pc.ontrack = (ev) => {
+      const localIds = new Set(
+        [
+          ...(this.localStream()?.getTracks() ?? []),
+          ...(this.screenStream?.getTracks() ?? []),
+        ].map((t) => t.id)
+      );
       const tracks = ev.streams?.[0]?.getTracks() ?? [ev.track];
       for (const t of tracks) {
+        if (localIds.has(t.id)) continue;
         if (!remote.getTracks().some((existing) => existing.id === t.id)) {
           remote.addTrack(t);
         }
@@ -467,7 +511,7 @@ export class CallService implements OnDestroy {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: wantVideo ? { width: { ideal: 1280 }, height: { ideal: 720 } } : false,
-        audio: true,
+        audio: AUDIO_CONSTRAINTS,
       });
       this.micEnabled.set(stream.getAudioTracks().length > 0);
       this.cameraEnabled.set(wantVideo && stream.getVideoTracks().length > 0);
@@ -476,7 +520,10 @@ export class CallService implements OnDestroy {
       const errName = (err as { name?: string })?.name || '';
       if (wantVideo) {
         try {
-          const audioOnly = await navigator.mediaDevices.getUserMedia({ video: false, audio: true });
+          const audioOnly = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: AUDIO_CONSTRAINTS,
+          });
           this.mediaNotice.set('Camera unavailable or busy — continuing with audio only.');
           this.micEnabled.set(true);
           this.cameraEnabled.set(false);
@@ -588,6 +635,7 @@ export class CallService implements OnDestroy {
     this.pendingCandidates = [];
     this.stopStream(this.screenStream);
     this.screenStream = null;
+    this.screenPreviewStream.set(null);
     this.stopStream(this.localStream());
     this.stopStream(this.remoteStream());
 

@@ -10,13 +10,13 @@
       </div>
       <div>
         <h1>WhatsChat</h1>
-        <p>Person-to-person real-time Socket.IO messenger &amp; smart AI bot</p>
+        <p>Password &amp; biometric secured Socket.IO messenger &amp; video chat</p>
       </div>
     </div>
 
     <div class="quick-section">
       <div class="section-header-row">
-        <span class="section-label">1-Click Quick Join (open 2 tabs with different users to chat live)</span>
+        <span class="section-label">Select an existing user (then enter password or verify biometric)</span>
         <button type="button" class="refresh-link" (click)="loadDirectory()" title="Refresh users list">
           Refresh
         </button>
@@ -27,8 +27,9 @@
           <button
             type="button"
             class="preset-btn"
+            [class.selected]="username().trim().toLowerCase() === preset.username"
             [disabled]="submitting()"
-            (click)="quickJoin(preset)"
+            (click)="selectDirectoryUser(preset)"
           >
             <span class="preset-avatar" [style.background]="preset.avatarColor">
               {{ getInitials(preset.displayName) }}
@@ -38,14 +39,21 @@
             </span>
             <span class="preset-meta">
               <strong>{{ preset.displayName }}</strong>
-              <small>&#64;{{ preset.username }}</small>
+              <small>
+                &#64;{{ preset.username }}
+                @if (preset.hasBiometric) {
+                  • 🪪
+                } @else if (preset.hasPassword) {
+                  • 🔒
+                }
+              </small>
             </span>
           </button>
         }
       </div>
     </div>
 
-    <div class="divider"><span>or add &amp; sign in as a new user</span></div>
+    <div class="divider"><span>sign in or register account</span></div>
 
     <form class="login-form" (ngSubmit)="signIn()">
       <label class="field">
@@ -57,41 +65,113 @@
           [ngModel]="username()"
           (ngModelChange)="username.set($event)"
           required
-          autocomplete="off"
+          autocomplete="username"
         />
       </label>
 
       <label class="field">
-        <span>Display Name</span>
-        <input
-          type="text"
-          name="displayName"
-          placeholder="e.g. Rahul Verma"
-          [ngModel]="displayName()"
-          (ngModelChange)="displayName.set($event)"
-          autocomplete="off"
-        />
+        <span>
+          Password *
+          @if (matchedUser() && !matchedUser()?.hasPassword) {
+            <small class="hint-tag">(Set a password for this account)</small>
+          } @else if (!matchedUser() && username().trim()) {
+            <small class="hint-tag">(Create password, min 4 chars)</small>
+          }
+        </span>
+        <div class="password-input-wrap">
+          <input
+            #passwordInput
+            [type]="showPassword() ? 'text' : 'password'"
+            name="password"
+            placeholder="Enter password (min 4 characters)"
+            [ngModel]="password()"
+            (ngModelChange)="password.set($event)"
+            minlength="4"
+            required
+            autocomplete="current-password"
+          />
+          <button
+            type="button"
+            class="toggle-eye"
+            (click)="showPassword.set(!showPassword())"
+            [attr.aria-label]="showPassword() ? 'Hide password' : 'Show password'"
+          >
+            {{ showPassword() ? 'Hide' : 'Show' }}
+          </button>
+        </div>
       </label>
 
-      <label class="field">
-        <span>About Status</span>
-        <input
-          type="text"
-          name="about"
-          placeholder="Hey there! I am using WhatsChat."
-          [ngModel]="about()"
-          (ngModelChange)="about.set($event)"
-          autocomplete="off"
-        />
-      </label>
+      @if (!matchedUser()) {
+        <label class="field">
+          <span>Display Name</span>
+          <input
+            type="text"
+            name="displayName"
+            placeholder="e.g. Rahul Verma"
+            [ngModel]="displayName()"
+            (ngModelChange)="displayName.set($event)"
+            autocomplete="name"
+          />
+        </label>
+
+        <label class="field">
+          <span>About Status</span>
+          <input
+            type="text"
+            name="about"
+            placeholder="Hey there! I am using WhatsChat."
+            [ngModel]="about()"
+            (ngModelChange)="about.set($event)"
+            autocomplete="off"
+          />
+        </label>
+      }
+
+      @if (chat.biometricSupported() && !matchedUser()?.hasBiometric) {
+        <label class="check-row">
+          <input
+            type="checkbox"
+            name="enrollBio"
+            [ngModel]="enrollBiometricAfterLogin()"
+            (ngModelChange)="enrollBiometricAfterLogin.set($event)"
+          />
+          <span>Register Biometric Passkey (Fingerprint / Windows Hello) right after sign-in</span>
+        </label>
+      }
+
+      @if (biometricStatus()) {
+        <div class="info-box">{{ biometricStatus() }}</div>
+      }
 
       @if (chat.authError()) {
         <div class="error-box" role="alert">{{ chat.authError() }}</div>
       }
 
-      <button type="submit" class="primary-btn" [disabled]="!username().trim() || submitting()">
-        {{ submitting() ? 'Connecting via Socket.IO...' : 'Create User & Start Chatting' }}
-      </button>
+      <div class="auth-buttons">
+        <button
+          type="submit"
+          class="primary-btn"
+          [disabled]="!username().trim() || password().length < 4 || submitting()"
+        >
+          {{ submitting() ? 'Verifying...' : matchedUser()?.hasPassword ? 'Sign In with Password' : 'Set Password & Start' }}
+        </button>
+
+        @if (chat.biometricSupported()) {
+          <button
+            type="button"
+            class="biometric-btn"
+            [disabled]="!username().trim() || submitting()"
+            (click)="signInBiometric()"
+            title="Verify with Fingerprint, Face ID, or Windows Hello"
+          >
+            🪪 Verify with Biometric / Passkey
+          </button>
+        } @else {
+          <small class="bio-note">
+            Biometric passkeys work on localhost or HTTPS domains; password auth is active on this URL.
+          </small>
+        }
+      </div>
     </form>
   </div>
 </div>

@@ -4,6 +4,11 @@ import { Subject, firstValueFrom } from 'rxjs';
 import { io, Socket } from 'socket.io-client';
 import { environment } from '../../environments/environment';
 import {
+  base64UrlToUint8Array,
+  bufferToBase64Url,
+  isDomainWebAuthnSupported,
+} from '../utils/webauthn';
+import {
   AuthResponse,
   ChatMessage,
   ContactSummary,
@@ -46,6 +51,10 @@ export class ChatService {
   readonly loadingMessages = signal<boolean>(false);
   readonly soundEnabled = signal<boolean>(true);
   readonly darkTheme = signal<boolean>(this.loadInitialTheme());
+  readonly sessionToken = signal<string | null>(null);
+  readonly prefillUsername = signal<string>('');
+  readonly pendingChatWith = signal<string | null>(null);
+  readonly biometricSupported = signal<boolean>(isDomainWebAuthnSupported());
 
   readonly activePeer = computed<ContactSummary | null>(() => {
     const peerId = this.activePeerId();
@@ -127,22 +136,20 @@ export class ChatService {
         const params = new URLSearchParams(window.location.search);
         const urlUser = params.get('user')?.trim();
         const chatWith = params.get('chatWith')?.trim();
-        if (urlUser) {
+        if (urlUser || chatWith) {
           window.history.replaceState({}, '', window.location.pathname);
-          void this.login({ username: urlUser }).then((ok) => {
-            if (ok && chatWith) {
-              void this.selectPeer(chatWith);
-            }
-          });
-          return;
+          if (urlUser) this.prefillUsername.set(urlUser);
+          if (chatWith) this.pendingChatWith.set(chatWith);
+          if (urlUser) return;
         }
       }
 
       const raw = sessionStorage.getItem(SESSION_KEY);
       if (!raw) return;
-      const saved = JSON.parse(raw) as LoginPayload;
-      if (saved?.username) {
-        void this.login(saved);
+      const saved = JSON.parse(raw) as { username?: string; sessionToken?: string };
+      if (saved?.username && saved?.sessionToken) {
+        this.sessionToken.set(saved.sessionToken);
+        void this.login({ username: saved.username, sessionToken: saved.sessionToken });
       }
     } catch {
       // Ignore invalid session data
@@ -178,11 +185,11 @@ export class ChatService {
     socket.on('connect', () => {
       this.connectionState.set('connected');
       const existing = this.currentUser();
-      if (existing) {
-        this.authenticateSocket({
+      const token = this.sessionToken();
+      if (existing && token) {
+        void this.authenticateSocket({
           username: existing.username,
-          displayName: existing.displayName,
-          about: existing.about,
+          sessionToken: token,
         });
       }
     });
@@ -259,7 +266,7 @@ export class ChatService {
     return true;
   }
 
-  async login(payload: LoginPayload): Promise<boolean> {
+  async login(payload: LoginPayload): Promise<AuthResponse> {
     this.authError.set(null);
     const socket = this.ensureSocket();
 
@@ -289,21 +296,32 @@ export class ChatService {
         this.authError.set(err.message);
       });
 
-      if (this.authError()) return false;
+      if (this.authError()) return { ok: false, error: this.authError() || 'Connection failed' };
     }
 
     const res = await this.authenticateSocket(payload);
     if (!res.ok || !res.user) {
+      if (res.requireBiometric && !payload.biometricToken) {
+        return res;
+      }
       this.authError.set(res.error || 'Failed to sign in');
-      return false;
+      return res;
     }
 
-    this.persistSession({
-      username: res.user.username,
-      displayName: res.user.displayName,
-      about: res.user.about,
-    });
-    return true;
+    if (res.sessionToken) {
+      this.sessionToken.set(res.sessionToken);
+      this.persistSession({
+        username: res.user.username,
+        sessionToken: res.sessionToken,
+      });
+    }
+
+    const nextPeer = this.pendingChatWith();
+    if (nextPeer) {
+      this.pendingChatWith.set(null);
+      void this.selectPeer(nextPeer);
+    }
+    return res;
   }
 
   private authenticateSocket(payload: LoginPayload): Promise<AuthResponse> {
@@ -329,6 +347,7 @@ export class ChatService {
     this.callSignal$.next({ event: 'local:logout', payload: null });
     this.stopTyping();
     this.clearSession();
+    this.sessionToken.set(null);
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -541,17 +560,261 @@ export class ChatService {
       this.socket.emit('user:update-profile', { displayName, about }, (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
-          this.persistSession({
-            username: res.user.username,
-            displayName: res.user.displayName,
-            about: res.user.about,
-          });
           resolve(true);
         } else {
           resolve(false);
         }
       });
     });
+  }
+
+  changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> {
+    return new Promise((resolve) => {
+      if (!this.socket?.connected) {
+        resolve({ ok: false, error: 'Not connected to server.' });
+        return;
+      }
+      this.socket.emit(
+        'user:change-password',
+        { currentPassword, newPassword },
+        (res: AuthResponse) => {
+          if (res?.ok && res.user) {
+            this.currentUser.set(res.user);
+          }
+          resolve({ ok: Boolean(res?.ok), error: res?.error });
+        }
+      );
+    });
+  }
+
+  setRequireBiometric(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
+    return new Promise((resolve) => {
+      if (!this.socket?.connected) {
+        resolve({ ok: false, error: 'Not connected to server.' });
+        return;
+      }
+      this.socket.emit('user:set-biometric-required', { enabled }, (res: AuthResponse) => {
+        if (res?.ok && res.user) {
+          this.currentUser.set(res.user);
+        }
+        resolve({ ok: Boolean(res?.ok), error: res?.error });
+      });
+    });
+  }
+
+  clearBiometrics(): Promise<boolean> {
+    return new Promise((resolve) => {
+      if (!this.socket?.connected) {
+        resolve(false);
+        return;
+      }
+      this.socket.emit('user:clear-biometrics', {}, (res: AuthResponse) => {
+        if (res?.ok && res.user) {
+          this.currentUser.set(res.user);
+          resolve(true);
+        } else {
+          resolve(false);
+        }
+      });
+    });
+  }
+
+  async registerBiometric(label = 'Device Biometric'): Promise<{ ok: boolean; error?: string }> {
+    const me = this.currentUser();
+    const token = this.sessionToken();
+    if (!me || !token) {
+      return { ok: false, error: 'Sign in first before registering biometrics.' };
+    }
+    if (!isDomainWebAuthnSupported()) {
+      return {
+        ok: false,
+        error: 'Biometric passkeys require HTTPS (or localhost) with a domain name rather than a raw IP.',
+      };
+    }
+
+    try {
+      const rpId = window.location.hostname;
+      const optRes = await firstValueFrom(
+        this.http.post<{
+          ok: boolean;
+          error?: string;
+          options?: {
+            challenge: string;
+            rp: { name: string; id: string };
+            user: { id: string; name: string; displayName: string };
+            pubKeyCredParams: PublicKeyCredentialParameters[];
+            authenticatorSelection: AuthenticatorSelectionCriteria;
+            excludeCredentials: { id: string; type: 'public-key' }[];
+            timeout: number;
+          };
+        }>(`${environment.backendUrl}/api/auth/webauthn/register-options`, {
+          userId: me.id,
+          sessionToken: token,
+          rpId,
+        })
+      );
+      if (!optRes?.ok || !optRes.options) {
+        return { ok: false, error: optRes?.error || 'Could not start biometric setup.' };
+      }
+
+      const opts = optRes.options;
+      const created = (await navigator.credentials.create({
+        publicKey: {
+          challenge: base64UrlToUint8Array(opts.challenge),
+          rp: opts.rp,
+          user: {
+            id: base64UrlToUint8Array(opts.user.id),
+            name: opts.user.name,
+            displayName: opts.user.displayName,
+          },
+          pubKeyCredParams: opts.pubKeyCredParams,
+          authenticatorSelection: opts.authenticatorSelection,
+          excludeCredentials: (opts.excludeCredentials || []).map((c) => ({
+            id: base64UrlToUint8Array(c.id),
+            type: 'public-key',
+          })),
+          timeout: opts.timeout,
+        },
+      })) as PublicKeyCredential | null;
+
+      if (!created) {
+        return { ok: false, error: 'Biometric prompt was cancelled.' };
+      }
+
+      const attestation = created.response as AuthenticatorAttestationResponse;
+      const spkiBuffer =
+        typeof attestation.getPublicKey === 'function' ? attestation.getPublicKey() : null;
+      const alg =
+        typeof attestation.getPublicKeyAlgorithm === 'function'
+          ? attestation.getPublicKeyAlgorithm()
+          : -7;
+
+      const verifyRes = await firstValueFrom(
+        this.http.post<{ ok: boolean; user?: UserProfile; error?: string }>(
+          `${environment.backendUrl}/api/auth/webauthn/register-verify`,
+          {
+            userId: me.id,
+            sessionToken: token,
+            challenge: opts.challenge,
+            credential: {
+              id: created.id,
+              label,
+              response: {
+                clientDataJSON: bufferToBase64Url(attestation.clientDataJSON),
+                attestationObject: bufferToBase64Url(attestation.attestationObject),
+                publicKeySpki: spkiBuffer ? bufferToBase64Url(spkiBuffer) : null,
+                publicKeyAlgorithm: alg,
+              },
+            },
+          }
+        )
+      );
+      if (verifyRes?.ok && verifyRes.user) {
+        this.currentUser.set(verifyRes.user);
+        return { ok: true };
+      }
+      return { ok: false, error: verifyRes?.error || 'Biometric registration failed.' };
+    } catch (err: unknown) {
+      const httpErr = err as { error?: { error?: string }; message?: string };
+      return {
+        ok: false,
+        error: httpErr?.error?.error || httpErr?.message || 'Biometric registration was cancelled or failed.',
+      };
+    }
+  }
+
+  async loginWithBiometric(username: string): Promise<boolean> {
+    this.authError.set(null);
+    const trimmed = username.trim();
+    if (!trimmed) {
+      this.authError.set('Enter your username to verify biometrics.');
+      return false;
+    }
+    if (!isDomainWebAuthnSupported()) {
+      this.authError.set(
+        'Biometric passkeys require HTTPS (or localhost) with a domain name rather than a raw IP.'
+      );
+      return false;
+    }
+
+    try {
+      const rpId = window.location.hostname;
+      const optRes = await firstValueFrom(
+        this.http.post<{
+          ok: boolean;
+          error?: string;
+          options?: {
+            challenge: string;
+            rpId: string;
+            allowCredentials: { id: string; type: 'public-key' }[];
+            userVerification: UserVerificationRequirement;
+            timeout: number;
+          };
+        }>(`${environment.backendUrl}/api/auth/webauthn/login-options`, {
+          username: trimmed,
+          rpId,
+        })
+      );
+      if (!optRes?.ok || !optRes.options) {
+        this.authError.set(optRes?.error || 'Biometric login unavailable.');
+        return false;
+      }
+
+      const opts = optRes.options;
+      const assertion = (await navigator.credentials.get({
+        publicKey: {
+          challenge: base64UrlToUint8Array(opts.challenge),
+          rpId: opts.rpId,
+          allowCredentials: opts.allowCredentials.map((c) => ({
+            id: base64UrlToUint8Array(c.id),
+            type: 'public-key',
+          })),
+          userVerification: opts.userVerification,
+          timeout: opts.timeout,
+        },
+      })) as PublicKeyCredential | null;
+
+      if (!assertion) {
+        this.authError.set('Biometric verification was cancelled.');
+        return false;
+      }
+
+      const assertRes = assertion.response as AuthenticatorAssertionResponse;
+      const verifyRes = await firstValueFrom(
+        this.http.post<{ ok: boolean; biometricToken?: string; error?: string }>(
+          `${environment.backendUrl}/api/auth/webauthn/login-verify`,
+          {
+            username: trimmed,
+            challenge: opts.challenge,
+            credential: {
+              id: assertion.id,
+              response: {
+                clientDataJSON: bufferToBase64Url(assertRes.clientDataJSON),
+                authenticatorData: bufferToBase64Url(assertRes.authenticatorData),
+                signature: bufferToBase64Url(assertRes.signature),
+              },
+            },
+          }
+        )
+      );
+
+      if (!verifyRes?.ok || !verifyRes.biometricToken) {
+        this.authError.set(verifyRes?.error || 'Biometric verification failed.');
+        return false;
+      }
+
+      const loginRes = await this.login({
+        username: trimmed,
+        biometricToken: verifyRes.biometricToken,
+      });
+      return loginRes.ok;
+    } catch (err: unknown) {
+      const httpErr = err as { error?: { error?: string }; message?: string };
+      this.authError.set(
+        httpErr?.error?.error || httpErr?.message || 'Biometric verification failed or was cancelled.'
+      );
+      return false;
+    }
   }
 
   private mergeIncomingUsers(allUsers: UserProfile[]): void {

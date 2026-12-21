@@ -118,6 +118,11 @@
     opacity: 0.6;
     cursor: not-allowed;
   }
+
+  &.selected {
+    border-color: var(--wa-accent);
+    background: var(--wa-accent-soft);
+  }
 }
 
 .preset-avatar {
