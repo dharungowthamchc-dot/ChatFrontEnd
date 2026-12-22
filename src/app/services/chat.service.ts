@@ -1,4 +1,4 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
+import { Injectable, computed, effect, inject, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Subject, firstValueFrom } from 'rxjs';
 import { io, Socket } from 'socket.io-client';
@@ -24,6 +24,8 @@ import {
 const SESSION_KEY = 'whatschat_session_user_v1';
 const LAST_SESSION_KEY = 'whatschat_last_session_v1';
 const THEME_KEY = 'whatschat_theme_v1';
+export const MESSAGES_PAGE_SIZE = 25;
+export const CONTACTS_PAGE_SIZE = 15;
 
 export function buildConversationId(userA: string, userB: string): string {
   return [userA, userB].sort().join(':');
@@ -40,6 +42,10 @@ export class ChatService {
   private isTypingSent = false;
   private audioCtx: AudioContext | null = null;
   private loginPassphrase: string | null = null;
+  private oldestMessageId: string | null = null;
+  private searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastServerFilterKey = '|all';
+  private readonly userDirectoryById = new Map<string, UserProfile>();
 
   readonly callSignal$ = new Subject<{ event: string; payload: unknown }>();
   readonly incomingMessageAlert$ = new Subject<ChatMessage>();
@@ -55,6 +61,11 @@ export class ChatService {
   readonly contactFilter = signal<'all' | 'unread' | 'online'>('all');
   readonly authError = signal<string | null>(null);
   readonly loadingMessages = signal<boolean>(false);
+  readonly hasOlderMessages = signal<boolean>(false);
+  readonly loadingOlderMessages = signal<boolean>(false);
+  readonly contactsHasMore = signal<boolean>(false);
+  readonly loadingMoreContacts = signal<boolean>(false);
+  readonly contactsTotal = signal<number>(0);
   readonly soundEnabled = signal<boolean>(true);
   readonly darkTheme = signal<boolean>(this.loadInitialTheme());
   readonly sessionToken = signal<string | null>(null);
@@ -108,6 +119,24 @@ export class ChatService {
     this.applyThemeClass(this.darkTheme());
     this.setupVisibilityTracking();
     this.restoreSession();
+
+    effect(() => {
+      const user = this.currentUser();
+      const query = this.searchQuery().trim();
+      const filter = this.contactFilter();
+      const key = `${query}|${filter}`;
+      if (!user || key === this.lastServerFilterKey) return;
+      this.lastServerFilterKey = key;
+      if (!this.contactsHasMore() && this.contactsTotal() <= CONTACTS_PAGE_SIZE) {
+        return;
+      }
+      if (this.searchDebounceTimer) {
+        clearTimeout(this.searchDebounceTimer);
+      }
+      this.searchDebounceTimer = setTimeout(() => {
+        void this.reloadContactsPageFromStart();
+      }, 200);
+    });
   }
 
   private setupVisibilityTracking(): void {
@@ -373,7 +402,12 @@ export class ChatService {
             this.sessionToken.set(res.sessionToken);
           }
           if (res.contacts) {
+            for (const c of res.contacts) {
+              this.userDirectoryById.set(c.id, c);
+            }
             this.contacts.set(this.sortContacts(res.contacts));
+            this.contactsHasMore.set(Boolean(res.contactsHasMore));
+            this.contactsTotal.set(Number(res.contactsTotal ?? res.contacts.length));
           }
           await this.initializeE2eeAfterAuth(
             res.user,
@@ -405,8 +439,16 @@ export class ChatService {
     this.connectionState.set('disconnected');
     this.currentUser.set(null);
     this.contacts.set([]);
+    this.contactsHasMore.set(false);
+    this.loadingMoreContacts.set(false);
+    this.contactsTotal.set(0);
+    this.userDirectoryById.clear();
     this.activePeerId.set(null);
     this.messages.set([]);
+    this.oldestMessageId = null;
+    this.hasOlderMessages.set(false);
+    this.loadingOlderMessages.set(false);
+    this.lastServerFilterKey = '|all';
     this.typingByConversation.set({});
     this.replyingTo.set(null);
     this.authError.set(null);
@@ -419,6 +461,8 @@ export class ChatService {
 
     if (!peerId) {
       this.messages.set([]);
+      this.oldestMessageId = null;
+      this.hasOlderMessages.set(false);
       return;
     }
 
@@ -431,23 +475,154 @@ export class ChatService {
     if (!me) return;
 
     this.loadingMessages.set(true);
+    this.oldestMessageId = null;
+    this.hasOlderMessages.set(false);
     try {
       const data = await firstValueFrom(
-        this.http.get<{ messages: ChatMessage[] }>(
-          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}`
+        this.http.get<{
+          messages: ChatMessage[];
+          hasMore?: boolean;
+          oldestId?: string | null;
+        }>(
+          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}`
         )
       );
       const rawMessages = data.messages || [];
       const decrypted = await Promise.all(rawMessages.map((m) => this.decryptMessageIfNeeded(m)));
       if (this.activePeerId() === peerId) {
         this.messages.set(decrypted);
+        this.oldestMessageId = data.oldestId ?? decrypted[0]?.id ?? null;
+        this.hasOlderMessages.set(Boolean(data.hasMore));
       }
     } catch {
       if (this.activePeerId() === peerId) {
         this.messages.set([]);
+        this.hasOlderMessages.set(false);
       }
     } finally {
       this.loadingMessages.set(false);
+    }
+  }
+
+  async loadOlderMessages(): Promise<number> {
+    const me = this.currentUser();
+    const peerId = this.activePeerId();
+    const beforeId = this.oldestMessageId;
+    if (!me || !peerId || !beforeId || this.loadingOlderMessages() || !this.hasOlderMessages()) {
+      return 0;
+    }
+
+    this.loadingOlderMessages.set(true);
+    try {
+      const data = await firstValueFrom(
+        this.http.get<{
+          messages: ChatMessage[];
+          hasMore?: boolean;
+          oldestId?: string | null;
+        }>(
+          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}&beforeId=${encodeURIComponent(beforeId)}`
+        )
+      );
+      const rawBatch = data.messages || [];
+      const decrypted = await Promise.all(rawBatch.map((m) => this.decryptMessageIfNeeded(m)));
+      if (this.activePeerId() === peerId && decrypted.length > 0) {
+        this.messages.update((existing) => {
+          const seen = new Set(existing.map((m) => m.id));
+          const olderUnique = decrypted.filter((m) => !seen.has(m.id));
+          return [...olderUnique, ...existing];
+        });
+        this.oldestMessageId = data.oldestId ?? decrypted[0]?.id ?? beforeId;
+        this.hasOlderMessages.set(Boolean(data.hasMore));
+      } else if (this.activePeerId() === peerId) {
+        this.hasOlderMessages.set(false);
+      }
+      return decrypted.length;
+    } catch {
+      return 0;
+    } finally {
+      this.loadingOlderMessages.set(false);
+    }
+  }
+
+  async loadMoreContacts(): Promise<number> {
+    const me = this.currentUser();
+    if (!me || this.loadingMoreContacts() || !this.contactsHasMore()) {
+      return 0;
+    }
+    this.loadingMoreContacts.set(true);
+    try {
+      const offset = this.contacts().length;
+      const search = encodeURIComponent(this.searchQuery().trim());
+      const filter = encodeURIComponent(this.contactFilter());
+      const data = await firstValueFrom(
+        this.http.get<{
+          users: ContactSummary[];
+          hasMore?: boolean;
+          total?: number;
+        }>(
+          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=${offset}&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`
+        )
+      );
+      const batch = await Promise.all(
+        (data.users || []).map(async (c) => {
+          this.userDirectoryById.set(c.id, c);
+          if (!c.lastMessage?.encrypted) return c;
+          return { ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) };
+        })
+      );
+      if (this.currentUser()?.id === me.id) {
+        this.contacts.update((existing) => {
+          const seen = new Set(existing.map((c) => c.id));
+          const fresh = batch.filter((c) => !seen.has(c.id));
+          return [...existing, ...fresh];
+        });
+        this.contactsHasMore.set(Boolean(data.hasMore));
+        if (typeof data.total === 'number') {
+          this.contactsTotal.set(data.total);
+        }
+      }
+      return batch.length;
+    } catch {
+      return 0;
+    } finally {
+      this.loadingMoreContacts.set(false);
+    }
+  }
+
+  private async reloadContactsPageFromStart(): Promise<void> {
+    const me = this.currentUser();
+    if (!me) return;
+    this.loadingMoreContacts.set(true);
+    try {
+      const search = encodeURIComponent(this.searchQuery().trim());
+      const filter = encodeURIComponent(this.contactFilter());
+      const data = await firstValueFrom(
+        this.http.get<{
+          users: ContactSummary[];
+          hasMore?: boolean;
+          total?: number;
+        }>(
+          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=0&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`
+        )
+      );
+      const batch = await Promise.all(
+        (data.users || []).map(async (c) => {
+          this.userDirectoryById.set(c.id, c);
+          if (!c.lastMessage?.encrypted) return c;
+          return { ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) };
+        })
+      );
+      if (this.currentUser()?.id === me.id) {
+        this.contacts.set(batch);
+        this.contactsHasMore.set(Boolean(data.hasMore));
+        if (typeof data.total === 'number') {
+          this.contactsTotal.set(data.total);
+        }
+      }
+    } catch {
+      // Keep current list on transient fetch error
+    } finally {
+      this.loadingMoreContacts.set(false);
     }
   }
 
@@ -769,7 +944,9 @@ export class ChatService {
     const senderPub =
       msg.senderId === me.id
         ? this.e2ee.getActivePublicKey() || me.e2eePublicKey || null
-        : this.contacts().find((c) => c.id === msg.senderId)?.e2eePublicKey || null;
+        : this.contacts().find((c) => c.id === msg.senderId)?.e2eePublicKey ||
+          this.userDirectoryById.get(msg.senderId)?.e2eePublicKey ||
+          null;
     return this.e2ee.decryptChatMessage(msg, me.id, senderPub);
   }
 
@@ -1028,10 +1205,35 @@ export class ChatService {
     const me = this.currentUser();
     if (!me) return;
 
-    const existingMap = new Map(this.contacts().map((c) => [c.id, c]));
+    for (const u of allUsers) {
+      this.userDirectoryById.set(u.id, u);
+    }
+
     const updatedMe = allUsers.find((u) => u.id === me.id);
     if (updatedMe) {
       this.currentUser.set(updatedMe);
+    }
+
+    const remotePeerCount = allUsers.filter((u) => u.id !== me.id).length;
+    if (!this.searchQuery().trim() && this.contactFilter() === 'all') {
+      this.contactsTotal.set(remotePeerCount);
+    }
+
+    const existingMap = new Map(this.contacts().map((c) => [c.id, c]));
+    if (this.contactsHasMore() || this.searchQuery().trim() || this.contactFilter() !== 'all') {
+      const updatedExisting: ContactSummary[] = this.contacts().map((existing) => {
+        const fresh = this.userDirectoryById.get(existing.id);
+        return fresh
+          ? {
+              ...fresh,
+              lastMessage: existing.lastMessage ?? null,
+              unreadCount: existing.unreadCount ?? 0,
+            }
+          : existing;
+      });
+      this.contacts.set(updatedExisting);
+      void this.redecryptContacts();
+      return;
     }
 
     const merged: ContactSummary[] = allUsers
@@ -1046,6 +1248,7 @@ export class ChatService {
       });
 
     this.contacts.set(this.sortContacts(merged));
+    this.contactsHasMore.set(false);
     void this.redecryptContacts();
   }
 
@@ -1082,7 +1285,15 @@ export class ChatService {
     if (!peerId) return;
 
     this.contacts.update((list) => {
-      const updated = list.map((contact) => {
+      const exists = list.some((contact) => contact.id === peerId);
+      let nextList = list;
+      if (!exists) {
+        const dirPeer = this.userDirectoryById.get(peerId);
+        if (dirPeer) {
+          nextList = [...list, { ...dirPeer, lastMessage: null, unreadCount: 0 }];
+        }
+      }
+      const updated = nextList.map((contact) => {
         if (contact.id !== peerId) return contact;
         const shouldIncrementUnread = !isForActiveChat && message.senderId !== me.id;
         return {

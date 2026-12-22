@@ -190,6 +190,39 @@
           </div>
         </div>
 
+        <div class="security-block">
+          <div class="security-row">
+            <span>🔔 Home Screen Alerts &amp; App Install</span>
+            <strong>{{ push.subscribed() ? 'Push Active' : push.permission() }}</strong>
+          </div>
+          <div class="security-btns">
+            <button
+              type="button"
+              class="btn-secondary"
+              [disabled]="!push.supported() || push.busy()"
+              (click)="push.toggleNotifications()"
+            >
+              {{ push.subscribed() ? 'Disable Push Alerts' : 'Enable Push Alerts' }}
+            </button>
+            <button
+              type="button"
+              class="btn-secondary"
+              (click)="sendDelayedTestAlert()"
+            >
+              Test Home Alert (3s)
+            </button>
+            @if (push.canInstallApp()) {
+              <button
+                type="button"
+                class="btn-primary"
+                (click)="push.installToHomeScreen()"
+              >
+                Add to Home Screen
+              </button>
+            }
+          </div>
+        </div>
+
         @if (securityMsg()) {
           <div class="info-box">{{ securityMsg() }}</div>
         }

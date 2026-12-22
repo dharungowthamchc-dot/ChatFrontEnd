@@ -1,6 +1,7 @@
 import { Component, EventEmitter, Output, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ChatService } from '../../services/chat.service';
+import { PushService } from '../../services/push.service';
 import { getInitials } from '../../utils/formatters';
 
 @Component({
@@ -12,6 +13,7 @@ import { getInitials } from '../../utils/formatters';
 })
 export class ProfileModalComponent {
   readonly chat = inject(ChatService);
+  readonly push = inject(PushService);
   @Output() closeModal = new EventEmitter<void>();
 
   displayName = signal(this.chat.currentUser()?.displayName || '');
@@ -145,5 +147,17 @@ export class ProfileModalComponent {
     } else {
       this.securityErr.set('Could not rotate encryption keys.');
     }
+  }
+
+  sendDelayedTestAlert(): void {
+    this.securityErr.set(null);
+    if (this.push.permission() !== 'granted') {
+      void this.push.enableNotifications();
+      return;
+    }
+    this.push.scheduleTestHomeAlert(3000);
+    this.securityMsg.set(
+      'Test alert scheduled in 3 seconds — switch to your Home Screen or lock screen now!'
+    );
   }
 }

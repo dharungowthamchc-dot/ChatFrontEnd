@@ -916,4 +916,51 @@ textarea {
   }
 }
 
+.load-older-pill,
+.load-older-btn {
+  display: block;
+  margin: 4px auto 10px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--wa-border);
+  background: var(--wa-bg-pill);
+  color: var(--wa-text-secondary);
+  font-size: 12px;
+  text-align: center;
+  position: relative;
+  z-index: 1;
+}
+
+.load-older-btn {
+  cursor: pointer;
+
+  &:hover {
+    color: var(--wa-accent);
+    border-color: var(--wa-accent);
+  }
+}
+
+.list-load-more,
+.list-load-more-btn {
+  display: block;
+  width: calc(100% - 24px);
+  margin: 8px 12px 14px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--wa-border);
+  background: transparent;
+  color: var(--wa-text-secondary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.list-load-more-btn {
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--wa-accent);
+    color: var(--wa-accent);
+  }
+}
+
 

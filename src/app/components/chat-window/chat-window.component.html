@@ -179,7 +179,7 @@
       </div>
     }
 
-    <div class="messages-viewport" #messagesViewport>
+    <div class="messages-viewport" #messagesViewport (scroll)="onMessagesScroll($event)">
       <div class="doodle-bg" aria-hidden="true"></div>
 
       @if (e2ee.needsBackupUnlock()) {
@@ -204,8 +204,16 @@
       }
 
       @if (chat.loadingMessages()) {
-        <div class="center-notice">Loading conversation...</div>
+        <div class="center-notice">Loading latest messages...</div>
       } @else {
+        @if (chat.loadingOlderMessages()) {
+          <div class="load-older-pill">Loading previous messages...</div>
+        } @else if (chat.hasOlderMessages()) {
+          <button type="button" class="load-older-btn" (click)="triggerLoadOlder()">
+            ↑ Scroll up or tap to load older messages
+          </button>
+        }
+
         @if (peer.isBot) {
           <div class="encryption-pill">
             🤖 You are chatting with <strong>WhatsBot AI</strong> (server-assisted). Try "help", "who is online", or math like "25 * 8".

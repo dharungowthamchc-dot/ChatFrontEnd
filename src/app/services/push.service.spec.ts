@@ -103,4 +103,29 @@ describe('PushService & CallService notification actions', () => {
 
     expect(declineCalls).toBe(1);
   });
+
+  it('shows Home Screen install banner when installable after alerts prompt is handled', () => {
+    const chat = TestBed.inject(ChatService);
+    const push = TestBed.inject(PushService);
+
+    chat.currentUser.set({
+      id: 'bob',
+      username: 'bob',
+      displayName: 'Bob',
+      phone: '',
+      about: '',
+      avatarColor: '#0088cc',
+      isBot: false,
+      online: true,
+      lastSeen: new Date().toISOString(),
+    });
+    push.permission.set('granted');
+    push.subscribed.set(true);
+    push.isStandalone.set(false);
+    push.canInstallApp.set(true);
+
+    expect(push.showInstallPrompt()).toBe(true);
+    push.dismissInstallPrompt();
+    expect(push.showInstallPrompt()).toBe(false);
+  });
 });

@@ -48,4 +48,12 @@ export class SidebarComponent {
   selectContact(contactId: string): void {
     void this.chat.selectPeer(contactId);
   }
+
+  onContactListScroll(event: Event): void {
+    const el = event.target as HTMLElement | null;
+    if (!el || this.chat.loadingMoreContacts() || !this.chat.contactsHasMore()) return;
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 72) {
+      void this.chat.loadMoreContacts();
+    }
+  }
 }

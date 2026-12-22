@@ -51,6 +51,38 @@
     </div>
   }
 
+  @if (push.showInstallPrompt()) {
+    <div class="wa-notif-prompt" role="region" aria-label="Install app to home screen">
+      <div class="wa-notif-copy">
+        <strong>Add WhatsChat to your Home Screen</strong>
+        @if (push.canInstallApp()) {
+          <span>Install as an app so calls &amp; alerts wake your Home Screen outside browser tabs.</span>
+        } @else {
+          <span>On iPhone/iPad: tap Share (↑) then "Add to Home Screen" for lock-screen push alerts.</span>
+        }
+      </div>
+      <div class="wa-notif-actions">
+        @if (push.canInstallApp()) {
+          <button
+            type="button"
+            class="wa-notif-enable"
+            (click)="push.installToHomeScreen()"
+          >
+            Add App
+          </button>
+        }
+        <button
+          type="button"
+          class="wa-notif-dismiss"
+          (click)="push.dismissInstallPrompt()"
+          aria-label="Dismiss install prompt"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  }
+
   @if (push.inAppBanner(); as banner) {
     <div
       class="wa-heads-up"

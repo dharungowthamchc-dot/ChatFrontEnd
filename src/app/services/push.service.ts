@@ -7,6 +7,12 @@ import { base64UrlToUint8Array } from '../utils/webauthn';
 
 const AUTH_META_CACHE = 'whatschat-push-meta-v1';
 const PROMPT_DISMISSED_KEY = 'whatschat_push_prompt_dismissed_v1';
+const INSTALL_DISMISSED_KEY = 'whatschat_install_prompt_dismissed_v1';
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
+}
 
 export interface InAppNotificationBanner {
   id: string;
@@ -34,6 +40,17 @@ export class PushService implements OnDestroy {
   private readonly subs = new Subscription();
   private registration: ServiceWorkerRegistration | null = null;
   private bannerTimer: ReturnType<typeof setTimeout> | null = null;
+  private deferredInstallPrompt: BeforeInstallPromptEvent | null = null;
+  private readonly handleBeforeInstall = (ev: Event) => {
+    ev.preventDefault();
+    this.deferredInstallPrompt = ev as BeforeInstallPromptEvent;
+    this.canInstallApp.set(true);
+  };
+  private readonly handleAppInstalled = () => {
+    this.deferredInstallPrompt = null;
+    this.canInstallApp.set(false);
+    this.isStandalone.set(true);
+  };
 
   readonly supported = signal<boolean>(
     typeof window !== 'undefined' && 'Notification' in window
@@ -45,7 +62,11 @@ export class PushService implements OnDestroy {
   readonly busy = signal<boolean>(false);
   readonly statusMessage = signal<string | null>(null);
   readonly inAppBanner = signal<InAppNotificationBanner | null>(null);
-  readonly promptDismissed = signal<boolean>(this.loadPromptDismissed());
+  readonly promptDismissed = signal<boolean>(this.loadSessionFlag(PROMPT_DISMISSED_KEY));
+  readonly installDismissed = signal<boolean>(this.loadSessionFlag(INSTALL_DISMISSED_KEY));
+  readonly canInstallApp = signal<boolean>(false);
+  readonly isStandalone = signal<boolean>(this.detectStandaloneMode());
+  readonly isIos = signal<boolean>(this.detectIosBrowser());
 
   readonly showEnablePrompt = computed<boolean>(() => {
     if (!this.chat.currentUser()) return false;
@@ -53,8 +74,15 @@ export class PushService implements OnDestroy {
     return this.permission() === 'default' || (this.permission() === 'granted' && !this.subscribed());
   });
 
+  readonly showInstallPrompt = computed<boolean>(() => {
+    if (!this.chat.currentUser() || this.showEnablePrompt()) return false;
+    if (this.isStandalone() || this.installDismissed()) return false;
+    return this.canInstallApp() || this.isIos();
+  });
+
   constructor() {
     this.initServiceWorkerListener();
+    this.initInstallPromptListeners();
 
     effect(() => {
       const user = this.chat.currentUser();
@@ -68,6 +96,11 @@ export class PushService implements OnDestroy {
         this.subscribed.set(false);
         void this.clearAuthMetaCache();
       }
+    });
+
+    effect(() => {
+      const unread = this.chat.currentUser() ? this.chat.totalUnreadCount() : 0;
+      this.syncAppBadge(unread);
     });
 
     this.subs.add(
@@ -146,13 +179,52 @@ export class PushService implements OnDestroy {
     if (this.bannerTimer) {
       clearTimeout(this.bannerTimer);
     }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeinstallprompt', this.handleBeforeInstall);
+      window.removeEventListener('appinstalled', this.handleAppInstalled);
+    }
   }
 
-  private loadPromptDismissed(): boolean {
+  private detectStandaloneMode(): boolean {
+    if (typeof window === 'undefined') return false;
+    const matchStandalone =
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(display-mode: standalone)').matches;
+    const navStandalone = (navigator as unknown as { standalone?: boolean }).standalone === true;
+    return Boolean(matchStandalone || navStandalone);
+  }
+
+  private detectIosBrowser(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    return /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+  }
+
+  private initInstallPromptListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.addEventListener('beforeinstallprompt', this.handleBeforeInstall);
+    window.addEventListener('appinstalled', this.handleAppInstalled);
+  }
+
+  private syncAppBadge(unreadCount: number): void {
+    if (typeof navigator === 'undefined') return;
+    const nav = navigator as unknown as {
+      setAppBadge?: (count?: number) => Promise<void>;
+      clearAppBadge?: () => Promise<void>;
+    };
     try {
-      return typeof sessionStorage !== 'undefined'
-        ? sessionStorage.getItem(PROMPT_DISMISSED_KEY) === '1'
-        : false;
+      if (unreadCount > 0 && typeof nav.setAppBadge === 'function') {
+        void nav.setAppBadge(unreadCount).catch(() => undefined);
+      } else if (typeof nav.clearAppBadge === 'function') {
+        void nav.clearAppBadge().catch(() => undefined);
+      }
+    } catch {
+      // Ignore badging API errors
+    }
+  }
+
+  private loadSessionFlag(key: string): boolean {
+    try {
+      return typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(key) === '1' : false;
     } catch {
       return false;
     }
@@ -165,6 +237,48 @@ export class PushService implements OnDestroy {
     } catch {
       // Ignore storage failures
     }
+  }
+
+  dismissInstallPrompt(): void {
+    this.installDismissed.set(true);
+    try {
+      sessionStorage.setItem(INSTALL_DISMISSED_KEY, '1');
+    } catch {
+      // Ignore storage failures
+    }
+  }
+
+  async installToHomeScreen(): Promise<boolean> {
+    if (!this.deferredInstallPrompt) return false;
+    try {
+      await this.deferredInstallPrompt.prompt();
+      const choice = await this.deferredInstallPrompt.userChoice;
+      if (choice.outcome === 'accepted') {
+        this.canInstallApp.set(false);
+        this.deferredInstallPrompt = null;
+        return true;
+      }
+    } catch {
+      // Ignore cancelled install prompt
+    }
+    return false;
+  }
+
+  scheduleTestHomeAlert(delayMs = 3000): boolean {
+    if (this.permission() !== 'granted') return false;
+    setTimeout(() => {
+      void this.showLocalNotification(
+        'WhatsChat Home Screen Alert',
+        'OS & Home Screen notifications are working!',
+        `test-alert:${Date.now()}`,
+        null,
+        {
+          kind: 'message',
+          vibrate: [250, 120, 250],
+        }
+      );
+    }, delayMs);
+    return true;
   }
 
   async enableNotifications(): Promise<void> {
@@ -426,10 +540,11 @@ export class PushService implements OnDestroy {
       if (reg) {
         const swOptions: NotificationOptions & Record<string, unknown> = {
           body,
-          icon: 'favicon.ico',
-          badge: 'favicon.ico',
+          icon: 'icons/icon-192.png',
+          badge: 'icons/badge-96.png',
           tag,
           renotify: true,
+          silent: false,
           requireInteraction: Boolean(extra.requireInteraction),
           data: {
             peerId,
@@ -446,7 +561,7 @@ export class PushService implements OnDestroy {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const note = new Notification(title, {
           body,
-          icon: 'favicon.ico',
+          icon: 'icons/icon-192.png',
           tag,
           requireInteraction: Boolean(extra.requireInteraction),
         });

@@ -161,7 +161,7 @@
     </div>
   </div>
 
-  <div class="contact-list" role="list">
+  <div class="contact-list" role="list" (scroll)="onContactListScroll($event)">
     @for (contact of chat.filteredContacts(); track contact.id) {
       <button
         type="button"
@@ -242,6 +242,14 @@
           </button>
         }
       </div>
+    }
+
+    @if (chat.loadingMoreContacts()) {
+      <div class="list-load-more">Loading more users...</div>
+    } @else if (chat.contactsHasMore()) {
+      <button type="button" class="list-load-more-btn" (click)="chat.loadMoreContacts()">
+        Load more users ({{ chat.contactsTotal() - chat.contacts().length }} remaining)
+      </button>
     }
   </div>
 </aside>

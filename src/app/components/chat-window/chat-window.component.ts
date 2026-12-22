@@ -46,6 +46,10 @@ export class ChatWindowComponent implements OnDestroy {
   private recordTimer: ReturnType<typeof setInterval> | null = null;
   private recordChunks: Blob[] = [];
   private shouldSendOnStop = false;
+  private prevPeerId: string | null = null;
+  private prevLastMsgId: string | null = null;
+  private prevMessageCount = 0;
+  private preservingScrollAnchor = false;
 
   readonly draft = signal('');
   readonly pendingAttachment = signal<MessageAttachment | null>(null);
@@ -83,12 +87,42 @@ export class ChatWindowComponent implements OnDestroy {
 
   constructor() {
     effect(() => {
-      // Trigger scroll whenever messages or typing indicator changes
-      this.chat.messages();
-      this.chat.activeTypingLabel();
-      this.chat.activePeerId();
-      this.showHeaderMenu.set(false);
-      setTimeout(() => this.scrollToBottom(), 20);
+      const peerId = this.chat.activePeerId();
+      const list = this.chat.messages();
+      const typing = this.chat.activeTypingLabel();
+      const lastMsg = list.length > 0 ? list[list.length - 1] : null;
+      const lastId = lastMsg?.id ?? null;
+      const peerChanged = peerId !== this.prevPeerId;
+      const bottomMsgChanged = lastId !== this.prevLastMsgId;
+      const prependedOlder =
+        !peerChanged && !bottomMsgChanged && list.length > this.prevMessageCount;
+
+      this.prevPeerId = peerId;
+      this.prevLastMsgId = lastId;
+      this.prevMessageCount = list.length;
+
+      if (peerChanged) {
+        this.showHeaderMenu.set(false);
+        setTimeout(() => this.scrollToBottom(), 20);
+        return;
+      }
+
+      if (this.preservingScrollAnchor || prependedOlder) {
+        return;
+      }
+
+      if (bottomMsgChanged) {
+        const mineId = this.chat.currentUser()?.id;
+        const isMineNew = Boolean(lastMsg && mineId && lastMsg.senderId === mineId);
+        if (isMineNew || this.isNearBottom()) {
+          setTimeout(() => this.scrollToBottom(), 20);
+        }
+        return;
+      }
+
+      if (typing && this.isNearBottom()) {
+        setTimeout(() => this.scrollToBottom(), 20);
+      }
     });
   }
 
@@ -362,6 +396,39 @@ export class ChatWindowComponent implements OnDestroy {
     } else {
       this.backupUnlockError.set('Incorrect password or passphrase for your E2EE key backup.');
     }
+  }
+
+  async onMessagesScroll(event: Event): Promise<void> {
+    const el = event.target as HTMLElement | null;
+    if (!el) return;
+    if (el.scrollTop <= 60 && this.chat.hasOlderMessages() && !this.chat.loadingOlderMessages()) {
+      await this.triggerLoadOlder();
+    }
+  }
+
+  async triggerLoadOlder(): Promise<void> {
+    const el = this.messagesViewport?.nativeElement;
+    const prevHeight = el?.scrollHeight ?? 0;
+    const prevTop = el?.scrollTop ?? 0;
+    this.preservingScrollAnchor = true;
+    try {
+      const loaded = await this.chat.loadOlderMessages();
+      if (loaded > 0 && el) {
+        setTimeout(() => {
+          el.scrollTop = Math.max(0, el.scrollHeight - prevHeight + prevTop);
+        }, 0);
+      }
+    } finally {
+      setTimeout(() => {
+        this.preservingScrollAnchor = false;
+      }, 30);
+    }
+  }
+
+  private isNearBottom(): boolean {
+    const el = this.messagesViewport?.nativeElement;
+    if (!el) return true;
+    return el.scrollHeight - el.scrollTop - el.clientHeight < 140;
   }
 
   private scrollToBottom(): void {

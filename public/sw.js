@@ -39,6 +39,24 @@ async function declineCallInBackground(callId) {
   }
 }
 
+async function incrementBadgeBestEffort() {
+  try {
+    if (self.navigator && typeof self.navigator.setAppBadge === 'function') {
+      await self.navigator.setAppBadge();
+    }
+  } catch {
+    // Badging API not supported in this browser
+  }
+}
+
+function resolveIconUrl(relPath) {
+  try {
+    return new URL(relPath, self.registration.scope).href;
+  } catch {
+    return relPath;
+  }
+}
+
 self.addEventListener('push', (event) => {
   let payload = { title: 'WhatsChat', body: 'New notification' };
   try {
@@ -51,6 +69,9 @@ self.addEventListener('push', (event) => {
     }
   }
 
+  const iconUrl = resolveIconUrl('icons/icon-192.png');
+  const badgeUrl = resolveIconUrl('icons/badge-96.png');
+
   event.waitUntil(
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       const hasFocusedWindow = windowClients.some(
@@ -62,10 +83,11 @@ self.addEventListener('push', (event) => {
         if (payload.reason === 'missed' && !hasFocusedWindow) {
           return self.registration.showNotification(payload.title || 'Missed call', {
             body: payload.body || '',
-            icon: 'favicon.ico',
-            badge: 'favicon.ico',
+            icon: iconUrl,
+            badge: badgeUrl,
             tag: `missed:${payload.callId || Date.now()}`,
             renotify: true,
+            silent: false,
             data: {
               peerId: payload.peerId || null,
               kind: 'message',
@@ -79,13 +101,16 @@ self.addEventListener('push', (event) => {
         return;
       }
 
+      await incrementBadgeBestEffort();
+
       const isCall = payload.kind === 'call';
       const notifOptions = {
         body: payload.body || '',
-        icon: 'favicon.ico',
-        badge: 'favicon.ico',
+        icon: iconUrl,
+        badge: badgeUrl,
         tag: payload.tag || (isCall && payload.callId ? `call:${payload.callId}` : 'whatschat-msg'),
         renotify: true,
+        silent: false,
         requireInteraction: isCall,
         vibrate: isCall ? [500, 250, 500, 250, 500, 250, 500] : [180, 80, 180],
         data: {

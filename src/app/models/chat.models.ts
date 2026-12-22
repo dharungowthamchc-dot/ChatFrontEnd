@@ -75,6 +75,8 @@ export interface AuthResponse {
   ok: boolean;
   user?: UserProfile;
   contacts?: ContactSummary[];
+  contactsHasMore?: boolean;
+  contactsTotal?: number;
   sessionToken?: string;
   e2eeKeyBackup?: E2eeEncryptedBackup | null;
   requireBiometric?: boolean;
