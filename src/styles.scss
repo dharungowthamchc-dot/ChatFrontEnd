@@ -963,4 +963,51 @@ textarea {
   }
 }
 
+.jarvis-pill-btn {
+  border: 1px solid var(--wa-border);
+  background: var(--wa-bg-pill);
+  color: var(--wa-text-primary);
+  border-radius: 999px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+
+  &.active {
+    border-color: var(--wa-accent);
+    background: var(--wa-accent-soft);
+    color: var(--wa-accent);
+  }
+}
+
+.jarvis-voice-bar {
+  margin: 0 12px 6px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: var(--wa-accent-soft);
+  border: 1px solid var(--wa-accent);
+  color: var(--wa-text-primary);
+  font-size: 12px;
+
+  &.error {
+    border-color: var(--wa-danger);
+    color: var(--wa-danger);
+    background: rgba(241, 92, 109, 0.12);
+  }
+}
+
+.speak-chip {
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 4px;
+  opacity: 0.78;
+
+  &:hover {
+    opacity: 1;
+  }
+}
+
 

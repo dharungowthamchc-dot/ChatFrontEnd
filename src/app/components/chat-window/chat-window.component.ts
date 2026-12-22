@@ -14,6 +14,7 @@ import { FormsModule } from '@angular/forms';
 import { ChatService } from '../../services/chat.service';
 import { CallService } from '../../services/call.service';
 import { E2eeService } from '../../services/e2ee.service';
+import { JarvisService } from '../../services/jarvis.service';
 import { ChatMessage, MessageAttachment, UserProfile } from '../../models/chat.models';
 import { formatFingerprintBlocks } from '../../utils/e2ee-crypto';
 import { MessageBubbleComponent } from '../message-bubble/message-bubble.component';
@@ -36,6 +37,7 @@ export class ChatWindowComponent implements OnDestroy {
   readonly chat = inject(ChatService);
   readonly call = inject(CallService);
   readonly e2ee = inject(E2eeService);
+  readonly jarvis = inject(JarvisService);
   @Output() openAddUser = new EventEmitter<void>();
 
   @ViewChild('messagesViewport') messagesViewport?: ElementRef<HTMLDivElement>;
@@ -71,7 +73,7 @@ export class ChatWindowComponent implements OnDestroy {
   formatFingerprintBlocks = formatFingerprintBlocks;
 
   readonly emojis = ['😀', '😂', '😍', '🥳', '👍', '🙏', '🔥', '🎉', '❤️', '💯', '🤔', '😎', '🚀', '✅', '💡', '👋'];
-  readonly botPrompts = ['help', 'who is online', 'calc 42 * 18', 'joke', 'time'];
+  readonly botPrompts = ['help', 'who is online', 'calc 42 * 18', 'notes', 'joke', 'time'];
 
   getInitials = getInitials;
   formatLastSeen = formatLastSeen;
@@ -172,7 +174,7 @@ export class ChatWindowComponent implements OnDestroy {
 
   insertBotMention(): void {
     const current = this.draft();
-    const next = current.startsWith('@bot ') ? current : `@bot ${current}`;
+    const next = /^@(?:jarvis|bot)\s/i.test(current) ? current : `@jarvis ${current}`;
     this.draft.set(next);
     this.composerInput?.nativeElement?.focus();
   }

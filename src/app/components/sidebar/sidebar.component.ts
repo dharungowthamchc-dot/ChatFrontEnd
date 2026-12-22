@@ -41,7 +41,7 @@ export class SidebarComponent {
       }
       return '📷 Photo';
     }
-    const prefix = last.isBotReply ? 'WhatsBot: ' : '';
+    const prefix = last.isBotReply ? 'J.A.R.V.I.S.: ' : '';
     return prefix + last.text;
   }
 

@@ -14,7 +14,18 @@
   <div class="bubble" [class.mine]="isMine" [class.bot]="message.isBotReply" [class.deleted]="message.deletedForEveryone">
     @if (message.isBotReply && !isMine) {
       <div class="bot-sender-tag">
-        <span class="bot-badge">WhatsBot AI</span>
+        <span class="bot-badge">⚡ J.A.R.V.I.S.</span>
+        @if (message.text) {
+          <button
+            type="button"
+            class="speak-chip"
+            (click)="speakMsg.emit(message.text)"
+            title="Speak aloud"
+            aria-label="Speak reply aloud"
+          >
+            🔊
+          </button>
+        }
       </div>
     }
 

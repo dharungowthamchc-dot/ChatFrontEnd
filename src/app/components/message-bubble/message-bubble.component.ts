@@ -31,6 +31,7 @@ export class MessageBubbleComponent implements OnDestroy {
   @Output() react = new EventEmitter<{ messageId: string; emoji: string }>();
   @Output() deleteMsg = new EventEmitter<string>();
   @Output() previewImage = new EventEmitter<string>();
+  @Output() speakMsg = new EventEmitter<string>();
 
   @ViewChild('audioPlayer') audioPlayerRef?: ElementRef<HTMLAudioElement>;
 

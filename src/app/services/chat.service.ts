@@ -49,6 +49,7 @@ export class ChatService {
 
   readonly callSignal$ = new Subject<{ event: string; payload: unknown }>();
   readonly incomingMessageAlert$ = new Subject<ChatMessage>();
+  readonly botReply$ = new Subject<ChatMessage>();
 
   readonly currentUser = signal<UserProfile | null>(null);
   readonly contacts = signal<ContactSummary[]>([]);
@@ -653,7 +654,8 @@ export class ChatService {
       : null;
 
     const peer = this.activePeer();
-    if (this.e2ee.canEncryptForPeer(peer) && peer?.e2eePublicKey) {
+    const isExplicitJarvisPrompt = /^@(?:jarvis|bot)\b/i.test(trimmed);
+    if (!isExplicitJarvisPrompt && this.e2ee.canEncryptForPeer(peer) && peer?.e2eePublicKey) {
       const msgType = attachment ? (attachment.kind === 'audio' ? 'audio' : 'image') : 'text';
       const encryptedPayload = await this.e2ee.encryptChatPayload({
         senderId: me.id,
@@ -1278,6 +1280,9 @@ export class ChatService {
     if (message.senderId !== me.id && (!isForActiveChat || isHidden)) {
       this.incomingMessageAlert$.next(message);
     }
+    if (message.isBotReply) {
+      this.botReply$.next(message);
+    }
 
     // Determine which contact row owns this conversation
     const participants = message.conversationId.split(':');
@@ -1390,7 +1395,7 @@ export class ChatService {
       payload.conversationId ||
       (payload.peerId ? buildConversationId(payload.userId, payload.peerId) : buildConversationId(me.id, payload.userId));
 
-    const label = payload.userId === 'whatsbot' ? 'WhatsBot AI is typing...' : 'typing...';
+    const label = payload.userId === 'whatsbot' ? 'J.A.R.V.I.S. is thinking...' : 'typing...';
 
     this.typingByConversation.update((map) => {
       const next = { ...map };

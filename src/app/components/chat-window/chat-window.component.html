@@ -16,7 +16,7 @@
 
         <span class="avatar-circle sm" [style.background]="peer.avatarColor">
           @if (peer.isBot) {
-            🤖
+            ⚡
           } @else {
             {{ getInitials(peer.displayName) }}
           }
@@ -29,14 +29,14 @@
           <div class="peer-title">
             <strong>{{ peer.displayName }}</strong>
             @if (peer.isBot) {
-              <span class="bot-badge">AI Bot</span>
+              <span class="bot-badge">JARVIS</span>
             }
           </div>
           <small [class.typing-status]="chat.activeTypingLabel()">
             @if (chat.activeTypingLabel(); as typingText) {
               {{ typingText }}
             } @else if (peer.isBot) {
-              Smart Assistant • always online
+              {{ jarvis.capabilities().llmConfigured ? 'Live Neural AI (' + jarvis.capabilities().provider + ')' : 'AI & Voice Core • always online' }}
             } @else if (peer.online) {
               online
             } @else {
@@ -80,6 +80,26 @@
             title="Open a second browser tab signed in as this user to test live chat"
           >
             Open Tab
+          </button>
+        } @else {
+          <button
+            type="button"
+            class="jarvis-pill-btn"
+            [class.active]="jarvis.listening()"
+            (click)="jarvis.startOrStopListening()"
+            title="Speak a voice command or prompt to J.A.R.V.I.S."
+          >
+            {{ jarvis.listening() ? '⏹ Listening...' : '🎙 Voice' }}
+          </button>
+
+          <button
+            type="button"
+            class="jarvis-pill-btn"
+            [class.active]="jarvis.voiceReplyEnabled()"
+            (click)="jarvis.speaking() ? jarvis.stopSpeaking() : jarvis.toggleVoiceReplies()"
+            title="Toggle spoken J.A.R.V.I.S. replies"
+          >
+            {{ jarvis.speaking() ? '🔇 Stop' : jarvis.voiceReplyEnabled() ? '🔊 Spoken' : '🔈 Muted' }}
           </button>
         }
 
@@ -216,7 +236,7 @@
 
         @if (peer.isBot) {
           <div class="encryption-pill">
-            🤖 You are chatting with <strong>WhatsBot AI</strong> (server-assisted). Try "help", "who is online", or math like "25 * 8".
+            ⚡ Connected to <strong>J.A.R.V.I.S.</strong> — ask anything, use <code>&#64;jarvis</code> in any chat, or tap <strong>🎙 Voice</strong> to speak.
           </div>
         } @else if (peer.e2eePublicKey && e2ee.unlocked()) {
           <button
@@ -256,6 +276,7 @@
             (react)="chat.reactToMessage($event.messageId, $event.emoji)"
             (deleteMsg)="chat.deleteMessageForEveryone($event)"
             (previewImage)="lightboxImage.set($event)"
+            (speakMsg)="jarvis.speak($event)"
           />
         }
 
@@ -268,6 +289,18 @@
     </div>
 
     <footer class="composer-wrap">
+      @if (jarvis.listening() || jarvis.voiceError() || jarvis.statusNote()) {
+        <div class="jarvis-voice-bar" [class.error]="jarvis.voiceError()">
+          @if (jarvis.listening()) {
+            <span>🎙 Listening: "{{ jarvis.liveTranscript() || 'Speak command or question...' }}"</span>
+          } @else if (jarvis.voiceError(); as err) {
+            <span>{{ err }}</span>
+          } @else if (jarvis.statusNote(); as note) {
+            <span>⚡ {{ note }}</span>
+          }
+        </div>
+      }
+
       @if (peer.isBot) {
         <div class="prompt-chips">
           @for (prompt of botPrompts; track prompt) {
@@ -384,9 +417,9 @@
               type="button"
               class="bot-mention-btn"
               (click)="insertBotMention()"
-              title="Ask WhatsBot AI inside this chat"
+              title="Summon J.A.R.V.I.S. inside this chat"
             >
-              &#64;bot
+              &#64;jarvis
             </button>
           }
 
@@ -449,7 +482,7 @@
           + Add New User
         </button>
         <button type="button" class="splash-btn secondary" (click)="chat.selectPeer('whatsbot')">
-          Chat with WhatsBot AI
+          ⚡ Launch J.A.R.V.I.S.
         </button>
       </div>
       <small>Tip: Open a second browser tab with another user (e.g. Bob or Alice) to test live 2-way messaging.</small>

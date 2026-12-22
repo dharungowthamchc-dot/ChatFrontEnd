@@ -136,7 +136,7 @@ export class CallService implements OnDestroy {
       return;
     }
     if (targetPeer.isBot) {
-      this.showError('WhatsBot AI supports text chat only.');
+      this.showError('Use J.A.R.V.I.S. voice commands or text chat directly.');
       return;
     }
 
