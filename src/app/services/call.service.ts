@@ -35,6 +35,8 @@ export class CallService implements OnDestroy {
   private errorTimeout: ReturnType<typeof setTimeout> | null = null;
   private audioCtx: AudioContext | null = null;
   private screenStream: MediaStream | null = null;
+  private remoteAudioElement: HTMLAudioElement | null = null;
+  private currentVideoDeviceId: string | null = null;
 
   readonly phase = signal<CallPhase>('idle');
   readonly callId = signal<string | null>(null);
@@ -45,6 +47,10 @@ export class CallService implements OnDestroy {
   readonly micEnabled = signal<boolean>(true);
   readonly cameraEnabled = signal<boolean>(true);
   readonly screenSharing = signal<boolean>(false);
+  readonly audioOutputMode = signal<'normal' | 'speaker'>('normal');
+  readonly facingMode = signal<'user' | 'environment'>('user');
+  readonly switchingCamera = signal<boolean>(false);
+  readonly swappedScreens = signal<boolean>(false);
   readonly remoteVideoEnabled = signal<boolean>(true);
   readonly remoteAudioEnabled = signal<boolean>(true);
   readonly mediaNotice = signal<string | null>(null);
@@ -225,6 +231,145 @@ export class CallService implements OnDestroy {
     }
     this.cameraEnabled.set(next);
     this.syncMediaState();
+  }
+
+  toggleSwapScreens(): void {
+    this.swappedScreens.update((v) => !v);
+  }
+
+  attachRemoteAudioElement(el: HTMLAudioElement | null): void {
+    this.remoteAudioElement = el;
+    if (el) {
+      void this.applyAudioOutputMode(this.audioOutputMode());
+    }
+  }
+
+  async toggleSpeakerMode(): Promise<void> {
+    const next: 'normal' | 'speaker' = this.audioOutputMode() === 'speaker' ? 'normal' : 'speaker';
+    this.audioOutputMode.set(next);
+    await this.applyAudioOutputMode(next);
+  }
+
+  private async applyAudioOutputMode(mode: 'normal' | 'speaker'): Promise<void> {
+    const el = this.remoteAudioElement;
+    if (!el) return;
+
+    // Normal mode uses softer earpiece/headset level; Speaker mode uses full loudspeaker output
+    el.volume = mode === 'speaker' ? 1.0 : 0.45;
+
+    const sinkCapable = el as unknown as { setSinkId?: (deviceId: string) => Promise<void> };
+    if (typeof sinkCapable.setSinkId !== 'function' || !navigator.mediaDevices?.enumerateDevices) {
+      return;
+    }
+
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const outputs = devices.filter((d) => d.kind === 'audiooutput');
+      if (outputs.length <= 1) return;
+
+      const target =
+        mode === 'speaker'
+          ? outputs.find((d) => /speaker|loud/i.test(d.label)) ||
+            outputs.find((d) => d.deviceId === 'default') ||
+            outputs[0]
+          : outputs.find((d) => /earpiece|handset|headset|headphone|communications/i.test(d.label)) ||
+            outputs.find((d) => d.deviceId === 'communications') ||
+            outputs.find((d) => d.deviceId === 'default') ||
+            outputs[0];
+
+      if (target) {
+        await sinkCapable.setSinkId(target.deviceId);
+      }
+    } catch {
+      // Browser/OS may restrict sink switching; volume level adjustment still applies
+    }
+  }
+
+  async switchCamera(): Promise<void> {
+    if (this.switchingCamera() || this.callType() !== 'video') return;
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+
+    if (this.screenSharing()) {
+      await this.stopScreenShare();
+    }
+
+    const nextMode: 'user' | 'environment' = this.facingMode() === 'user' ? 'environment' : 'user';
+    this.switchingCamera.set(true);
+
+    try {
+      const devices = navigator.mediaDevices.enumerateDevices
+        ? await navigator.mediaDevices.enumerateDevices()
+        : [];
+      const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+
+      const existing = this.localStream();
+      const oldVideoTrack = existing?.getVideoTracks()[0] ?? null;
+      const oldDeviceId = oldVideoTrack?.getSettings?.().deviceId || this.currentVideoDeviceId;
+
+      // Stop previous video track first so mobile hardware releases the active camera
+      if (oldVideoTrack) {
+        oldVideoTrack.stop();
+      }
+
+      let newStream: MediaStream | null = null;
+      try {
+        newStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { exact: nextMode }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+      } catch {
+        if (videoInputs.length > 1) {
+          const currentIdx = videoInputs.findIndex((d) => d.deviceId === oldDeviceId);
+          const nextDevice = videoInputs[(currentIdx + 1) % videoInputs.length];
+          try {
+            newStream = await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: nextDevice.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+              audio: false,
+            });
+          } catch {
+            newStream = null;
+          }
+        }
+        if (!newStream) {
+          newStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: nextMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: false,
+          });
+        }
+      }
+
+      const newVideoTrack = newStream.getVideoTracks()[0];
+      if (!newVideoTrack) return;
+      this.currentVideoDeviceId = newVideoTrack.getSettings?.().deviceId || null;
+
+      const audioTracks = existing ? existing.getAudioTracks() : [];
+      const updatedStream = new MediaStream([...audioTracks, newVideoTrack]);
+      this.localStream.set(updatedStream);
+      this.facingMode.set(nextMode);
+      this.cameraEnabled.set(true);
+
+      const videoTransceiver = this.pc
+        ?.getTransceivers()
+        .find((t) => t.sender.track?.kind === 'video' || t.receiver.track?.kind === 'video');
+      if (videoTransceiver) {
+        if (videoTransceiver.direction === 'recvonly') {
+          videoTransceiver.direction = 'sendrecv';
+          await videoTransceiver.sender.replaceTrack(newVideoTrack);
+          if (this.callId()) {
+            const offer = await this.pc!.createOffer();
+            await this.pc!.setLocalDescription(offer);
+            this.chat.emitCallSignal('call:offer', { callId: this.callId(), sdp: offer });
+          }
+        } else {
+          await videoTransceiver.sender.replaceTrack(newVideoTrack);
+        }
+      }
+      this.syncMediaState();
+    } catch {
+      this.mediaNotice.set('Could not switch to back/other camera on this device.');
+    } finally {
+      this.switchingCamera.set(false);
+    }
   }
 
   async toggleScreenShare(): Promise<void> {
@@ -645,6 +790,12 @@ export class CallService implements OnDestroy {
     this.localStream.set(null);
     this.remoteStream.set(null);
     this.screenSharing.set(false);
+    this.audioOutputMode.set('normal');
+    this.facingMode.set('user');
+    this.switchingCamera.set(false);
+    this.swappedScreens.set(false);
+    this.currentVideoDeviceId = null;
+    this.remoteAudioElement = null;
     this.micEnabled.set(true);
     this.cameraEnabled.set(true);
     this.elapsedSeconds.set(0);

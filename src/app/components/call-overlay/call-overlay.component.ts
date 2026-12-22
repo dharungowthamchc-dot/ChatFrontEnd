@@ -44,6 +44,7 @@ export class CallOverlayComponent {
         const remoteAudioEl = this.remoteAudioRef?.nativeElement;
         if (remoteAudioEl) {
           remoteAudioEl.muted = false;
+          this.call.attachRemoteAudioElement(remoteAudioEl);
           if (remoteAudioEl.srcObject !== remoteAudio) {
             remoteAudioEl.srcObject = remoteAudio;
             const playResult = remoteAudioEl.play?.();

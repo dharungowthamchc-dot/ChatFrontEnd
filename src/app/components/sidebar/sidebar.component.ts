@@ -1,6 +1,7 @@
 import { Component, EventEmitter, Output, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ChatService, buildConversationId } from '../../services/chat.service';
+import { PushService } from '../../services/push.service';
 import { ContactSummary } from '../../models/chat.models';
 import { formatAudioDuration, formatShortTime, getInitials } from '../../utils/formatters';
 
@@ -13,6 +14,7 @@ import { formatAudioDuration, formatShortTime, getInitials } from '../../utils/f
 })
 export class SidebarComponent {
   readonly chat = inject(ChatService);
+  readonly push = inject(PushService);
   @Output() openProfile = new EventEmitter<void>();
   @Output() openAddUser = new EventEmitter<string>();
 

@@ -1,5 +1,6 @@
 import { Component, inject, signal } from '@angular/core';
 import { ChatService } from './services/chat.service';
+import { PushService } from './services/push.service';
 import { LoginComponent } from './components/login/login.component';
 import { SidebarComponent } from './components/sidebar/sidebar.component';
 import { ChatWindowComponent } from './components/chat-window/chat-window.component';
@@ -23,6 +24,7 @@ import { CallOverlayComponent } from './components/call-overlay/call-overlay.com
 })
 export class App {
   readonly chat = inject(ChatService);
+  readonly push = inject(PushService);
   readonly profileOpen = signal(false);
   readonly addUserOpen = signal(false);
   readonly addUserSeed = signal('');

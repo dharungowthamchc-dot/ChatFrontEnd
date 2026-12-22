@@ -37,6 +37,7 @@ export class ChatService {
   private audioCtx: AudioContext | null = null;
 
   readonly callSignal$ = new Subject<{ event: string; payload: unknown }>();
+  readonly incomingMessageAlert$ = new Subject<ChatMessage>();
 
   readonly currentUser = signal<UserProfile | null>(null);
   readonly contacts = signal<ContactSummary[]>([]);
@@ -95,7 +96,17 @@ export class ChatService {
 
   constructor() {
     this.applyThemeClass(this.darkTheme());
+    this.setupVisibilityTracking();
     this.restoreSession();
+  }
+
+  private setupVisibilityTracking(): void {
+    if (typeof document === 'undefined') return;
+    document.addEventListener('visibilitychange', () => {
+      if (this.socket?.connected && this.currentUser()) {
+        this.socket.emit('user:visibility', { visible: !document.hidden });
+      }
+    });
   }
 
   toggleTheme(): void {
@@ -327,7 +338,8 @@ export class ChatService {
   private authenticateSocket(payload: LoginPayload): Promise<AuthResponse> {
     return new Promise((resolve) => {
       const socket = this.ensureSocket();
-      socket.emit('auth:login', payload, (res: AuthResponse) => {
+      const visible = typeof document !== 'undefined' ? !document.hidden : true;
+      socket.emit('auth:login', { ...payload, visible }, (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
           if (res.contacts) {
@@ -858,6 +870,11 @@ export class ChatService {
       }
     } else if (message.senderId !== me.id) {
       this.playIncomingTone();
+    }
+
+    const isHidden = typeof document !== 'undefined' ? document.hidden : false;
+    if (message.senderId !== me.id && (!isForActiveChat || isHidden)) {
+      this.incomingMessageAlert$.next(message);
     }
 
     // Determine which contact row owns this conversation
