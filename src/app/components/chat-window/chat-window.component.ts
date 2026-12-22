@@ -13,7 +13,9 @@ import {
 import { FormsModule } from '@angular/forms';
 import { ChatService } from '../../services/chat.service';
 import { CallService } from '../../services/call.service';
-import { ChatMessage, MessageAttachment } from '../../models/chat.models';
+import { E2eeService } from '../../services/e2ee.service';
+import { ChatMessage, MessageAttachment, UserProfile } from '../../models/chat.models';
+import { formatFingerprintBlocks } from '../../utils/e2ee-crypto';
 import { MessageBubbleComponent } from '../message-bubble/message-bubble.component';
 import {
   formatAudioDuration,
@@ -33,6 +35,7 @@ import {
 export class ChatWindowComponent implements OnDestroy {
   readonly chat = inject(ChatService);
   readonly call = inject(CallService);
+  readonly e2ee = inject(E2eeService);
   @Output() openAddUser = new EventEmitter<void>();
 
   @ViewChild('messagesViewport') messagesViewport?: ElementRef<HTMLDivElement>;
@@ -55,6 +58,13 @@ export class ChatWindowComponent implements OnDestroy {
   readonly isRecording = signal(false);
   readonly recordingSeconds = signal(0);
   readonly sendingVoice = signal(false);
+  readonly showSecurityModal = signal(false);
+  readonly activeSafetyNumber = signal<string | null>(null);
+  readonly backupUnlockPassword = signal('');
+  readonly backupUnlockError = signal<string | null>(null);
+  readonly unlockBusy = signal(false);
+
+  formatFingerprintBlocks = formatFingerprintBlocks;
 
   readonly emojis = ['😀', '😂', '😍', '🥳', '👍', '🙏', '🔥', '🎉', '❤️', '💯', '🤔', '😎', '🚀', '✅', '💡', '👋'];
   readonly botPrompts = ['help', 'who is online', 'calc 42 * 18', 'joke', 'time'];
@@ -330,6 +340,28 @@ export class ChatWindowComponent implements OnDestroy {
 
   toggleHeaderMenu(): void {
     this.showHeaderMenu.update((v) => !v);
+  }
+
+  async openSafetyModal(peer: UserProfile): Promise<void> {
+    this.showHeaderMenu.set(false);
+    this.activeSafetyNumber.set(null);
+    this.showSecurityModal.set(true);
+    const num = await this.e2ee.computePeerSafetyNumber(peer);
+    this.activeSafetyNumber.set(num);
+  }
+
+  async unlockEncryptedChats(): Promise<void> {
+    const pwd = this.backupUnlockPassword();
+    if (!pwd || this.unlockBusy()) return;
+    this.unlockBusy.set(true);
+    this.backupUnlockError.set(null);
+    const ok = await this.chat.unlockE2eeWithPassword(pwd);
+    this.unlockBusy.set(false);
+    if (ok) {
+      this.backupUnlockPassword.set('');
+    } else {
+      this.backupUnlockError.set('Incorrect password or passphrase for your E2EE key backup.');
+    }
   }
 
   private scrollToBottom(): void {

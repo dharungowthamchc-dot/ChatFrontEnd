@@ -1,3 +1,9 @@
+import type {
+  E2eeEncryptedBackup,
+  E2eeEnvelope,
+  E2eePublicKeyBundle,
+} from '../utils/e2ee-crypto';
+
 export interface UserProfile {
   id: string;
   username: string;
@@ -11,6 +17,8 @@ export interface UserProfile {
   hasBiometric?: boolean;
   biometricCount?: number;
   requireBiometric?: boolean;
+  e2eePublicKey?: E2eePublicKeyBundle | null;
+  hasE2eeBackup?: boolean;
   lastSeen: string;
   createdAt?: string;
 }
@@ -52,6 +60,10 @@ export interface ChatMessage {
   type: 'text' | 'image' | 'audio' | 'system';
   replyTo: MessageReplyRef | null;
   attachment: MessageAttachment | null;
+  encrypted?: E2eeEnvelope | null;
+  isEncrypted?: boolean;
+  e2eeVerified?: boolean;
+  e2eeDecryptFailed?: boolean;
   reactions: MessageReaction[];
   status: MessageStatus;
   isBotReply: boolean;
@@ -64,6 +76,7 @@ export interface AuthResponse {
   user?: UserProfile;
   contacts?: ContactSummary[];
   sessionToken?: string;
+  e2eeKeyBackup?: E2eeEncryptedBackup | null;
   requireBiometric?: boolean;
   error?: string;
 }

@@ -1,3 +1,5 @@
+const AUTH_META_CACHE = 'whatschat-push-meta-v1';
+
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -5,6 +7,37 @@ self.addEventListener('install', () => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
+
+async function closeCallNotifications(callId) {
+  if (!callId || !self.registration?.getNotifications) return;
+  const list = await self.registration.getNotifications({ tag: `call:${callId}` });
+  for (const item of list) {
+    item.close();
+  }
+}
+
+async function declineCallInBackground(callId) {
+  if (!callId || typeof caches === 'undefined') return;
+  try {
+    const cache = await caches.open(AUTH_META_CACHE);
+    const metaKey = new URL('auth-meta', self.registration.scope).href;
+    const cached = await cache.match(metaKey);
+    if (!cached) return;
+    const meta = await cached.json();
+    if (!meta?.backendUrl || !meta?.userId || !meta?.sessionToken) return;
+    await fetch(`${meta.backendUrl}/api/call/decline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        callId,
+        userId: meta.userId,
+        sessionToken: meta.sessionToken,
+      }),
+    });
+  } catch {
+    // Best-effort background decline
+  }
+}
 
 self.addEventListener('push', (event) => {
   let payload = { title: 'WhatsChat', body: 'New notification' };
@@ -19,50 +52,117 @@ self.addEventListener('push', (event) => {
   }
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       const hasFocusedWindow = windowClients.some(
         (c) => c.focused && c.visibilityState === 'visible'
       );
+
+      if (payload.kind === 'call-ended') {
+        await closeCallNotifications(payload.callId);
+        if (payload.reason === 'missed' && !hasFocusedWindow) {
+          return self.registration.showNotification(payload.title || 'Missed call', {
+            body: payload.body || '',
+            icon: 'favicon.ico',
+            badge: 'favicon.ico',
+            tag: `missed:${payload.callId || Date.now()}`,
+            renotify: true,
+            data: {
+              peerId: payload.peerId || null,
+              kind: 'message',
+            },
+          });
+        }
+        return;
+      }
+
       if (hasFocusedWindow && payload.kind !== 'call') {
         return;
       }
-      return self.registration.showNotification(payload.title || 'WhatsChat', {
+
+      const isCall = payload.kind === 'call';
+      const notifOptions = {
         body: payload.body || '',
         icon: 'favicon.ico',
         badge: 'favicon.ico',
-        tag: payload.tag || 'whatschat-msg',
+        tag: payload.tag || (isCall && payload.callId ? `call:${payload.callId}` : 'whatschat-msg'),
         renotify: true,
-        requireInteraction: payload.kind === 'call',
-        vibrate: payload.kind === 'call' ? [300, 150, 300, 150, 300] : [180, 80, 180],
+        requireInteraction: isCall,
+        vibrate: isCall ? [500, 250, 500, 250, 500, 250, 500] : [180, 80, 180],
         data: {
           peerId: payload.peerId || null,
           kind: payload.kind || 'message',
+          callId: payload.callId || null,
+          callType: payload.callType || null,
         },
-      });
+      };
+
+      if (isCall) {
+        notifOptions.actions = [
+          { action: 'accept', title: 'Answer' },
+          { action: 'decline', title: 'Decline' },
+        ];
+      }
+
+      return self.registration.showNotification(payload.title || 'WhatsChat', notifOptions);
     })
   );
 });
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  const peerId = event.notification?.data?.peerId || null;
+  const data = event.notification?.data || {};
+  const peerId = data.peerId || null;
+  const kind = data.kind || 'message';
+  const callId = data.callId || null;
+
+  if (event.action === 'decline' && kind === 'call' && callId) {
+    event.waitUntil(
+      self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+        if (windowClients.length > 0) {
+          windowClients[0].postMessage({
+            type: 'notification:call-action',
+            action: 'decline',
+            peerId,
+            callId,
+          });
+          return;
+        }
+        return declineCallInBackground(callId);
+      })
+    );
+    return;
+  }
+
+  const callAction = kind === 'call' ? (event.action === 'accept' ? 'accept' : 'open') : null;
 
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (windowClients) => {
       for (const client of windowClients) {
         if ('focus' in client) {
-          client.focus();
-          if (peerId) {
+          await client.focus();
+          if (kind === 'call' && callId) {
+            client.postMessage({
+              type: 'notification:call-action',
+              action: callAction,
+              peerId,
+              callId,
+            });
+          } else if (peerId) {
             client.postMessage({ type: 'notification:open-chat', peerId });
           }
           return;
         }
       }
-      const targetUrl = new URL(
-        peerId ? `?chatWith=${encodeURIComponent(peerId)}` : '',
-        self.registration.scope
-      ).href;
-      return self.clients.openWindow(targetUrl);
+
+      const targetUrl = new URL(self.registration.scope);
+      if (peerId) {
+        targetUrl.searchParams.set('chatWith', peerId);
+      }
+      if (kind === 'call' && callId) {
+        targetUrl.searchParams.set('callId', callId);
+        targetUrl.searchParams.set('callAction', callAction || 'open');
+      }
+      return self.clients.openWindow(targetUrl.href);
     })
   );
 });

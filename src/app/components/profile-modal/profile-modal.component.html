@@ -125,6 +125,71 @@
           </button>
         </div>
 
+        <div class="security-block">
+          <div class="security-row">
+            <span>🔐 End-to-End Encryption</span>
+            <strong>
+              {{
+                chat.e2ee.unlocked()
+                  ? 'Active (AES-256-GCM)'
+                  : chat.e2ee.needsBackupUnlock()
+                    ? 'Locked Backup'
+                    : 'Initializing'
+              }}
+            </strong>
+          </div>
+
+          @if (chat.e2ee.getFormattedFingerprint(); as fp) {
+            <code class="e2ee-key-box">{{ fp }}</code>
+          }
+
+          <div class="security-btns">
+            <button
+              type="button"
+              class="btn-secondary"
+              [disabled]="!chat.e2ee.unlocked() || securityBusy()"
+              (click)="copyRecoveryKey()"
+            >
+              Export Recovery Key
+            </button>
+            <button
+              type="button"
+              class="btn-secondary"
+              [disabled]="securityBusy()"
+              (click)="rotateEncryptionKeys()"
+            >
+              Rotate Keys
+            </button>
+          </div>
+
+          @if (exportedRecovery(); as exported) {
+            <textarea
+              class="e2ee-recovery-textarea"
+              readonly
+              rows="4"
+              aria-label="Exported E2EE recovery bundle"
+              [value]="exported"
+            ></textarea>
+          }
+
+          <div class="e2ee-import-row">
+            <input
+              type="text"
+              placeholder="Paste recovery JSON to restore keys..."
+              [ngModel]="recoveryInput()"
+              (ngModelChange)="recoveryInput.set($event)"
+            />
+            <button
+              type="button"
+              class="btn-secondary"
+              [disabled]="!recoveryInput().trim() || securityBusy()"
+              (click)="importRecoveryKey()"
+            >
+              Import
+            </button>
+          </div>
+        </div>
+
         @if (securityMsg()) {
           <div class="info-box">{{ securityMsg() }}</div>
         }

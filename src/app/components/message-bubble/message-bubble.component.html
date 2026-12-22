@@ -104,6 +104,20 @@
     }
 
     <div class="msg-meta">
+      @if (message.isEncrypted && !message.deletedForEveryone) {
+        <span
+          class="e2ee-msg-lock"
+          [title]="
+            message.e2eeDecryptFailed
+              ? 'Encrypted message (unlock backup or rotate mismatch)'
+              : message.e2eeVerified
+                ? 'End-to-end encrypted & ECDSA-verified (AES-256-GCM)'
+                : 'End-to-end encrypted (AES-256-GCM)'
+          "
+        >
+          {{ message.e2eeDecryptFailed ? '⚠️' : '🔒' }}
+        </span>
+      }
       <time>{{ formatShortTime(message.createdAt) }}</time>
       @if (isMine && !message.deletedForEveryone) {
         <span

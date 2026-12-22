@@ -24,5 +24,54 @@
     />
   }
 
+  @if (push.showEnablePrompt()) {
+    <div class="wa-notif-prompt" role="region" aria-label="Notification permission prompt">
+      <div class="wa-notif-copy">
+        <strong>Enable WhatsApp-style call &amp; message alerts</strong>
+        <span>Get full incoming call rings with Answer/Decline buttons even when away.</span>
+      </div>
+      <div class="wa-notif-actions">
+        <button
+          type="button"
+          class="wa-notif-enable"
+          [disabled]="push.busy()"
+          (click)="push.enableNotifications()"
+        >
+          {{ push.busy() ? 'Enabling...' : 'Enable Alerts' }}
+        </button>
+        <button
+          type="button"
+          class="wa-notif-dismiss"
+          (click)="push.dismissEnablePrompt()"
+          aria-label="Dismiss notification prompt"
+        >
+          ✕
+        </button>
+      </div>
+    </div>
+  }
+
+  @if (push.inAppBanner(); as banner) {
+    <div
+      class="wa-heads-up"
+      role="status"
+      aria-live="polite"
+      (click)="push.openInAppBanner()"
+    >
+      <div class="wa-heads-up-body">
+        <strong>{{ banner.title }}</strong>
+        <span>{{ banner.body }}</span>
+      </div>
+      <button
+        type="button"
+        class="wa-heads-up-close"
+        (click)="$event.stopPropagation(); push.dismissInAppBanner()"
+        aria-label="Dismiss alert"
+      >
+        ✕
+      </button>
+    </div>
+  }
+
   <app-call-overlay />
 }

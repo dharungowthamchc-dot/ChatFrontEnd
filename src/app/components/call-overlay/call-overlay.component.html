@@ -19,6 +19,11 @@
         </span>
         <h2>{{ call.peer()?.displayName || 'Unknown User' }}</h2>
         <p>&#64;{{ call.peer()?.username }}</p>
+        @if (call.isCallEncrypted() && call.callSecurityCode(); as code) {
+          <div class="e2ee-call-pill" title="End-to-end encrypted DTLS-SRTP media & ECDH/ECDSA signaling">
+            🔐 E2EE • Verify Code: <strong>{{ code }}</strong>
+          </div>
+        }
 
         <div class="incoming-actions">
           <button
@@ -69,6 +74,14 @@
         </div>
 
         <div class="stage-badges">
+          @if (call.isCallEncrypted()) {
+            <span
+              class="e2ee-call-pill"
+              [title]="call.callSecurityCode() ? 'DTLS-SRTP + E2EE Signaling • Code: ' + call.callSecurityCode() : 'End-to-End Encrypted'"
+            >
+              🔐 {{ call.callSecurityCode() ? call.callSecurityCode() : 'E2EE' }}
+            </span>
+          }
           <button
             type="button"
             class="audio-mode-pill"

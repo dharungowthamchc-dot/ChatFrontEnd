@@ -1,6 +1,8 @@
 import { Injectable, OnDestroy, computed, inject, signal } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { ChatService } from './chat.service';
+import { E2eeService } from './e2ee.service';
+import type { E2eeEnvelope, E2eePublicKeyBundle } from '../utils/e2ee-crypto';
 import { UserProfile } from '../models/chat.models';
 import { environment } from '../../environments/environment';
 
@@ -25,6 +27,7 @@ const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
 })
 export class CallService implements OnDestroy {
   private readonly chat = inject(ChatService);
+  private readonly e2ee = inject(E2eeService);
   private readonly sub: Subscription;
 
   private pc: RTCPeerConnection | null = null;
@@ -37,6 +40,9 @@ export class CallService implements OnDestroy {
   private screenStream: MediaStream | null = null;
   private remoteAudioElement: HTMLAudioElement | null = null;
   private currentVideoDeviceId: string | null = null;
+  private readonly handleUserGesture = () => {
+    this.unlockAudioContext();
+  };
 
   readonly phase = signal<CallPhase>('idle');
   readonly callId = signal<string | null>(null);
@@ -56,6 +62,8 @@ export class CallService implements OnDestroy {
   readonly mediaNotice = signal<string | null>(null);
   readonly callError = signal<string | null>(null);
   readonly elapsedSeconds = signal<number>(0);
+  readonly callSecurityCode = signal<string | null>(null);
+  readonly isCallEncrypted = signal<boolean>(false);
 
   readonly isSecureContext = typeof window !== 'undefined' ? window.isSecureContext : true;
   readonly isHttpOrigin =
@@ -107,10 +115,18 @@ export class CallService implements OnDestroy {
     this.sub = this.chat.callSignal$.subscribe(({ event, payload }) => {
       void this.handleSignal(event, payload);
     });
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', this.handleUserGesture, { passive: true });
+      window.addEventListener('keydown', this.handleUserGesture, { passive: true });
+    }
   }
 
   ngOnDestroy(): void {
     this.sub.unsubscribe();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.handleUserGesture);
+      window.removeEventListener('keydown', this.handleUserGesture);
+    }
     this.cleanupCallState();
   }
 
@@ -121,10 +137,6 @@ export class CallService implements OnDestroy {
     }
     if (targetPeer.isBot) {
       this.showError('WhatsBot AI supports text chat only.');
-      return;
-    }
-    if (!targetPeer.online) {
-      this.showError(`${targetPeer.displayName} is currently offline.`);
       return;
     }
 
@@ -153,6 +165,7 @@ export class CallService implements OnDestroy {
           return;
         }
         this.callId.set(res.callId);
+        void this.refreshCallE2eeState(res.callId);
         this.startRingtone('outgoing');
         this.ringTimeout = setTimeout(() => {
           if (this.phase() === 'outgoing') {
@@ -356,9 +369,10 @@ export class CallService implements OnDestroy {
           videoTransceiver.direction = 'sendrecv';
           await videoTransceiver.sender.replaceTrack(newVideoTrack);
           if (this.callId()) {
+            const activeCallId = this.callId()!;
             const offer = await this.pc!.createOffer();
             await this.pc!.setLocalDescription(offer);
-            this.chat.emitCallSignal('call:offer', { callId: this.callId(), sdp: offer });
+            await this.emitEncryptedOrPlainCallSignal('call:offer', activeCallId, { sdp: offer });
           }
         } else {
           await videoTransceiver.sender.replaceTrack(newVideoTrack);
@@ -399,9 +413,10 @@ export class CallService implements OnDestroy {
         }
         await videoTransceiver.sender.replaceTrack(screenTrack);
         if (needsRenegotiation && this.callId()) {
+          const activeCallId = this.callId()!;
           const offer = await this.pc.createOffer();
           await this.pc.setLocalDescription(offer);
-          this.chat.emitCallSignal('call:offer', { callId: this.callId(), sdp: offer });
+          await this.emitEncryptedOrPlainCallSignal('call:offer', activeCallId, { sdp: offer });
         }
       } else {
         this.pc.addTrack(screenTrack, display);
@@ -443,6 +458,29 @@ export class CallService implements OnDestroy {
 
     const data = payload as Record<string, unknown>;
 
+    if (event === 'local:notification-call-action') {
+      const actionCallId = String(data['callId'] || '');
+      const action = (data['action'] as 'accept' | 'decline' | 'open') || 'open';
+      const peerId = (data['peerId'] as string | null) || null;
+      if (this.phase() === 'incoming' && (!actionCallId || this.callId() === actionCallId)) {
+        if (action === 'accept') {
+          void this.acceptIncomingCall();
+        } else if (action === 'decline') {
+          this.declineIncomingCall();
+        } else if (peerId) {
+          void this.chat.selectPeer(peerId);
+        }
+        return;
+      }
+      if (actionCallId) {
+        this.chat.pendingCallAction.set({ callId: actionCallId, action, peerId });
+      }
+      if (peerId && action !== 'decline') {
+        void this.chat.selectPeer(peerId);
+      }
+      return;
+    }
+
     if (event === 'call:incoming') {
       const incomingId = String(data['callId'] || '');
       const fromUser = data['fromUser'] as UserProfile | undefined;
@@ -461,6 +499,21 @@ export class CallService implements OnDestroy {
       this.remoteVideoEnabled.set(type === 'video');
       this.remoteAudioEnabled.set(true);
       this.phase.set('incoming');
+      void this.refreshCallE2eeState(incomingId);
+
+      const pending = this.chat.pendingCallAction();
+      if (pending && pending.callId === incomingId) {
+        this.chat.pendingCallAction.set(null);
+        if (pending.action === 'accept') {
+          void this.acceptIncomingCall();
+          return;
+        }
+        if (pending.action === 'decline') {
+          this.declineIncomingCall();
+          return;
+        }
+      }
+
       this.startRingtone('incoming');
       return;
     }
@@ -484,7 +537,7 @@ export class CallService implements OnDestroy {
       const pc = this.createPeerConnection(activeId, true);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      this.chat.emitCallSignal('call:offer', { callId: activeId, sdp: offer });
+      await this.emitEncryptedOrPlainCallSignal('call:offer', activeId, { sdp: offer });
       this.syncMediaState();
       return;
     }
@@ -492,13 +545,20 @@ export class CallService implements OnDestroy {
     if (event === 'call:offer') {
       const activeId = this.callId();
       if (!activeId || activeId !== String(data['callId'] || '')) return;
+      const unwrapped = await this.unwrapCallSignalPayload<{ sdp?: RTCSessionDescriptionInit }>(
+        data,
+        activeId
+      );
+      if (!unwrapped?.sdp) {
+        this.showError('Rejected unverified call signal.');
+        return;
+      }
       const pc = this.pc ?? this.createPeerConnection(activeId, false);
-      const sdp = data['sdp'] as RTCSessionDescriptionInit;
-      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      await pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      this.chat.emitCallSignal('call:answer', { callId: activeId, sdp: answer });
+      await this.emitEncryptedOrPlainCallSignal('call:answer', activeId, { sdp: answer });
       this.markCallActive();
       return;
     }
@@ -506,8 +566,15 @@ export class CallService implements OnDestroy {
     if (event === 'call:answer') {
       const activeId = this.callId();
       if (!activeId || activeId !== String(data['callId'] || '') || !this.pc) return;
-      const sdp = data['sdp'] as RTCSessionDescriptionInit;
-      await this.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      const unwrapped = await this.unwrapCallSignalPayload<{ sdp?: RTCSessionDescriptionInit }>(
+        data,
+        activeId
+      );
+      if (!unwrapped?.sdp) {
+        this.showError('Rejected unverified call answer.');
+        return;
+      }
+      await this.pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
       this.markCallActive();
       return;
@@ -516,7 +583,11 @@ export class CallService implements OnDestroy {
     if (event === 'call:ice-candidate') {
       const activeId = this.callId();
       if (!activeId || activeId !== String(data['callId'] || '')) return;
-      const candidate = data['candidate'] as RTCIceCandidateInit | undefined;
+      const unwrapped = await this.unwrapCallSignalPayload<{ candidate?: RTCIceCandidateInit }>(
+        data,
+        activeId
+      );
+      const candidate = unwrapped?.candidate;
       if (!candidate) return;
       if (this.pc && this.pc.remoteDescription) {
         await this.pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => undefined);
@@ -591,8 +662,7 @@ export class CallService implements OnDestroy {
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
-        this.chat.emitCallSignal('call:ice-candidate', {
-          callId,
+        void this.emitEncryptedOrPlainCallSignal('call:ice-candidate', callId, {
           candidate: ev.candidate.toJSON(),
         });
       }
@@ -705,46 +775,90 @@ export class CallService implements OnDestroy {
     }
   }
 
+  private getOrCreateAudioContext(): AudioContext | null {
+    if (typeof window === 'undefined') return null;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!this.audioCtx) {
+      this.audioCtx = new AudioCtx();
+    }
+    if (this.audioCtx.state === 'suspended') {
+      void this.audioCtx.resume().catch(() => undefined);
+    }
+    return this.audioCtx;
+  }
+
+  private unlockAudioContext(): void {
+    try {
+      const ctx = this.getOrCreateAudioContext();
+      if (ctx && ctx.state === 'running' && typeof window !== 'undefined') {
+        window.removeEventListener('pointerdown', this.handleUserGesture);
+        window.removeEventListener('keydown', this.handleUserGesture);
+      }
+    } catch {
+      // Ignore AudioContext restriction prior to gesture
+    }
+  }
+
+  private scheduleRingBurst(
+    ctx: AudioContext,
+    freqA: number,
+    freqB: number,
+    startOffset: number,
+    peakGain: number
+  ): void {
+    const start = ctx.currentTime + startOffset;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freqA, start);
+    osc.frequency.setValueAtTime(freqB, start + 0.14);
+    gain.gain.setValueAtTime(0.001, start);
+    gain.gain.exponentialRampToValueAtTime(peakGain, start + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.34);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(start);
+    osc.stop(start + 0.36);
+  }
+
   private startRingtone(mode: 'incoming' | 'outgoing'): void {
     this.stopRingtone();
     const playBeep = () => {
-      if (typeof window === 'undefined') return;
       try {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-        if (!AudioCtx) return;
-        if (!this.audioCtx) this.audioCtx = new AudioCtx();
-        if (this.audioCtx.state === 'suspended') {
-          void this.audioCtx.resume();
+        if (mode === 'incoming' && typeof navigator !== 'undefined' && navigator.vibrate) {
+          navigator.vibrate([450, 200, 450]);
         }
-        const now = this.audioCtx.currentTime;
-        const osc = this.audioCtx.createOscillator();
-        const gain = this.audioCtx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(mode === 'incoming' ? 587 : 440, now);
+        const ctx = this.getOrCreateAudioContext();
+        if (!ctx) return;
         if (mode === 'incoming') {
-          osc.frequency.setValueAtTime(784, now + 0.16);
+          this.scheduleRingBurst(ctx, 587, 784, 0, 0.14);
+          this.scheduleRingBurst(ctx, 587, 784, 0.44, 0.14);
+        } else {
+          this.scheduleRingBurst(ctx, 440, 440, 0, 0.06);
         }
-        gain.gain.setValueAtTime(0.04, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
-        osc.connect(gain);
-        gain.connect(this.audioCtx.destination);
-        osc.start(now);
-        osc.stop(now + 0.36);
       } catch {
         // Ignore audio blocked errors
       }
     };
 
     playBeep();
-    this.ringtoneInterval = setInterval(playBeep, 2000);
+    this.ringtoneInterval = setInterval(playBeep, 2200);
   }
 
   private stopRingtone(): void {
     if (this.ringtoneInterval) {
       clearInterval(this.ringtoneInterval);
       this.ringtoneInterval = null;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.vibrate) {
+        navigator.vibrate(0);
+      }
+    } catch {
+      // Ignore vibration cleanup errors
     }
   }
 
@@ -800,5 +914,71 @@ export class CallService implements OnDestroy {
     this.cameraEnabled.set(true);
     this.elapsedSeconds.set(0);
     this.mediaNotice.set(null);
+    this.callSecurityCode.set(null);
+    this.isCallEncrypted.set(false);
+  }
+
+  private resolvePeerPublicKey(): E2eePublicKeyBundle | null {
+    const p = this.peer();
+    if (!p) return null;
+    if (p.e2eePublicKey) return p.e2eePublicKey;
+    return this.chat.contacts().find((c) => c.id === p.id)?.e2eePublicKey || null;
+  }
+
+  private async refreshCallE2eeState(activeCallId: string): Promise<void> {
+    const peerPub = this.resolvePeerPublicKey();
+    if (!this.e2ee.unlocked() || !peerPub) {
+      this.isCallEncrypted.set(false);
+      this.callSecurityCode.set(null);
+      return;
+    }
+    const sas = await this.e2ee.getCallSecurityCode(peerPub, activeCallId);
+    if (this.callId() === activeCallId) {
+      this.isCallEncrypted.set(true);
+      this.callSecurityCode.set(sas);
+    }
+  }
+
+  private async emitEncryptedOrPlainCallSignal(
+    event: 'call:offer' | 'call:answer' | 'call:ice-candidate',
+    callId: string,
+    body: Record<string, unknown>
+  ): Promise<void> {
+    const me = this.chat.currentUser();
+    const peer = this.peer();
+    const peerPub = this.resolvePeerPublicKey();
+    if (me && peer && peerPub && this.e2ee.unlocked()) {
+      try {
+        const encryptedSignal = await this.e2ee.encryptCallSignal(
+          me.id,
+          peer.id,
+          peerPub,
+          callId,
+          body
+        );
+        this.chat.emitCallSignal(event, { callId, encryptedSignal });
+        return;
+      } catch {
+        // Fallback if WebCrypto unavailable
+      }
+    }
+    this.chat.emitCallSignal(event, { callId, ...body });
+  }
+
+  private async unwrapCallSignalPayload<T>(
+    data: Record<string, unknown>,
+    callId: string
+  ): Promise<T | null> {
+    const encryptedSignal = data['encryptedSignal'] as E2eeEnvelope | undefined;
+    if (!encryptedSignal) {
+      return data as T;
+    }
+    const me = this.chat.currentUser();
+    const peerPub = this.resolvePeerPublicKey();
+    if (!me || !this.e2ee.unlocked()) {
+      return null;
+    }
+    const decrypted = await this.e2ee.decryptCallSignal<T>(encryptedSignal, me.id, peerPub, callId);
+    return decrypted ? decrypted.data : null;
   }
 }

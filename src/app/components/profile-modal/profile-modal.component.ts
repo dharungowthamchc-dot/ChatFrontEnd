@@ -20,6 +20,8 @@ export class ProfileModalComponent {
 
   currentPassword = signal('');
   newPassword = signal('');
+  recoveryInput = signal('');
+  exportedRecovery = signal<string | null>(null);
   securityMsg = signal<string | null>(null);
   securityErr = signal<string | null>(null);
   securityBusy = signal(false);
@@ -93,6 +95,55 @@ export class ProfileModalComponent {
     this.securityBusy.set(false);
     if (ok) {
       this.securityMsg.set('Removed all registered biometric passkeys.');
+    }
+  }
+
+  copyRecoveryKey(): void {
+    const exported = this.chat.e2ee.exportRecoveryBundle();
+    if (!exported) {
+      this.securityErr.set('Unlock encryption keys first before exporting.');
+      return;
+    }
+    this.exportedRecovery.set(exported);
+    this.securityErr.set(null);
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(exported).then(
+        () => this.securityMsg.set('Recovery key bundle copied to clipboard. Store it safely offline.'),
+        () => this.securityMsg.set('Recovery key bundle shown below — copy and store it offline.')
+      );
+    } else {
+      this.securityMsg.set('Recovery key bundle shown below — copy and store it offline.');
+    }
+  }
+
+  async importRecoveryKey(): Promise<void> {
+    const raw = this.recoveryInput().trim();
+    if (!raw || this.securityBusy()) return;
+    this.securityBusy.set(true);
+    this.securityErr.set(null);
+    this.securityMsg.set(null);
+    const ok = await this.chat.importE2eeRecoveryKey(raw);
+    this.securityBusy.set(false);
+    if (ok) {
+      this.recoveryInput.set('');
+      this.securityMsg.set('Recovery key imported and encrypted messages unlocked!');
+    } else {
+      this.securityErr.set('Invalid recovery key JSON for this user.');
+    }
+  }
+
+  async rotateEncryptionKeys(): Promise<void> {
+    if (this.securityBusy()) return;
+    this.securityBusy.set(true);
+    this.securityErr.set(null);
+    this.securityMsg.set(null);
+    const ok = await this.chat.rotateE2eeKeys();
+    this.securityBusy.set(false);
+    if (ok) {
+      this.exportedRecovery.set(null);
+      this.securityMsg.set('Generated and published a fresh ECDH P-256 + ECDSA P-256 key pair.');
+    } else {
+      this.securityErr.set('Could not rotate encryption keys.');
     }
   }
 }

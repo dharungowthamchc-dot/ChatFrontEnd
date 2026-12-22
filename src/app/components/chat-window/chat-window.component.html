@@ -51,9 +51,8 @@
           <button
             type="button"
             class="icon-btn"
-            [disabled]="!peer.online"
             (click)="call.startCall(peer, 'video')"
-            [title]="peer.online ? 'Video call' : peer.displayName + ' is offline'"
+            [title]="peer.online ? 'Video call' : 'Video call (pings via notification if away)'"
             aria-label="Start video call"
           >
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
@@ -65,9 +64,8 @@
           <button
             type="button"
             class="icon-btn"
-            [disabled]="!peer.online"
             (click)="call.startCall(peer, 'audio')"
-            [title]="peer.online ? 'Voice call' : peer.displayName + ' is offline'"
+            [title]="peer.online ? 'Voice call' : 'Voice call (pings via notification if away)'"
             aria-label="Start voice call"
           >
             <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
@@ -134,6 +132,11 @@
               Search messages
             </button>
             @if (!peer.isBot) {
+              @if (peer.e2eePublicKey && e2ee.unlocked()) {
+                <button type="button" role="menuitem" (click)="openSafetyModal(peer)">
+                  🔐 Verify Safety Number
+                </button>
+              }
               <button
                 type="button"
                 role="menuitem"
@@ -179,16 +182,57 @@
     <div class="messages-viewport" #messagesViewport>
       <div class="doodle-bg" aria-hidden="true"></div>
 
+      @if (e2ee.needsBackupUnlock()) {
+        <div class="e2ee-unlock-bar">
+          <span>🔒 Enter your password to unlock end-to-end encrypted messages on this device:</span>
+          <div class="e2ee-unlock-row">
+            <input
+              type="password"
+              placeholder="Account password..."
+              [ngModel]="backupUnlockPassword()"
+              (ngModelChange)="backupUnlockPassword.set($event)"
+              (keydown.enter)="unlockEncryptedChats()"
+            />
+            <button type="button" [disabled]="unlockBusy() || !backupUnlockPassword()" (click)="unlockEncryptedChats()">
+              {{ unlockBusy() ? 'Unlocking...' : 'Unlock' }}
+            </button>
+          </div>
+          @if (backupUnlockError(); as err) {
+            <small>{{ err }}</small>
+          }
+        </div>
+      }
+
       @if (chat.loadingMessages()) {
         <div class="center-notice">Loading conversation...</div>
       } @else {
-        <div class="encryption-pill">
-          @if (peer.isBot) {
-            🤖 You are chatting with <strong>WhatsBot AI</strong>. Try "help", "who is online", or math like "25 * 8".
-          } @else {
-            🔒 Live person-to-person Socket.IO chat with <strong>{{ peer.displayName }}</strong>. Type <code>&#64;bot</code> anytime for AI help.
-          }
-        </div>
+        @if (peer.isBot) {
+          <div class="encryption-pill">
+            🤖 You are chatting with <strong>WhatsBot AI</strong> (server-assisted). Try "help", "who is online", or math like "25 * 8".
+          </div>
+        } @else if (peer.e2eePublicKey && e2ee.unlocked()) {
+          <button
+            type="button"
+            class="encryption-pill clickable"
+            [class.warning]="e2ee.hasPeerKeyChanged(peer)"
+            (click)="openSafetyModal(peer)"
+          >
+            @if (e2ee.hasPeerKeyChanged(peer)) {
+              ⚠️ <strong>{{ peer.displayName }}</strong>'s encryption key changed. Tap to verify Safety Number.
+            } @else {
+              🔐 Messages, photos, voice &amp; calls are <strong>End-to-End Encrypted</strong> (AES-256-GCM • ECDH P-256).
+              @if (e2ee.isPeerVerified(peer)) {
+                <strong> ✓ Verified</strong>
+              } @else {
+                <span> Tap to verify</span>
+              }
+            }
+          </button>
+        } @else {
+          <div class="encryption-pill">
+            🔒 Waiting for <strong>{{ peer.displayName }}</strong> to sign in once to exchange E2EE public keys.
+          </div>
+        }
 
         @for (msg of displayedMessages(); track msg.id; let idx = $index) {
           @if (shouldShowDateDivider(idx, displayedMessages())) {
@@ -409,5 +453,57 @@
   <div class="lightbox" (click)="lightboxImage.set(null)">
     <img [src]="src" alt="Image preview" (click)="$event.stopPropagation()" />
     <button type="button" class="lightbox-close" (click)="lightboxImage.set(null)" aria-label="Close preview">&times;</button>
+  </div>
+}
+
+@if (showSecurityModal() && chat.activePeer(); as activePeer) {
+  <div class="modal-backdrop" (click)="showSecurityModal.set(false)">
+    <div
+      class="modal-card e2ee-verify-modal"
+      (click)="$event.stopPropagation()"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Verify End-to-End Encryption"
+    >
+      <header class="modal-header">
+        <h2>🔐 Encryption Safety Number</h2>
+        <button type="button" class="icon-btn" (click)="showSecurityModal.set(false)" aria-label="Close">
+          &times;
+        </button>
+      </header>
+
+      <p class="e2ee-modal-desc">
+        Messages, voice notes, images, and call signals with <strong>{{ activePeer.displayName }}</strong>
+        are secured with <code>ECDH P-256 + HKDF-SHA-256 + AES-256-GCM + ECDSA P-256</code>. The server cannot read them.
+      </p>
+
+      @if (activeSafetyNumber(); as safetyNum) {
+        <div class="safety-number-grid" aria-label="60-digit safety number">
+          {{ safetyNum }}
+        </div>
+      } @else {
+        <div class="safety-number-grid">Computing fingerprint...</div>
+      }
+
+      @if (activePeer.e2eePublicKey; as peerPub) {
+        <div class="e2ee-fp-row">
+          <span>{{ activePeer.displayName }}'s Key:</span>
+          <code>{{ formatFingerprintBlocks(peerPub.fingerprint) }}</code>
+        </div>
+      }
+
+      <div class="e2ee-verify-footer">
+        <button
+          type="button"
+          class="btn-primary"
+          (click)="e2ee.togglePeerVerification(activePeer)"
+        >
+          {{ e2ee.isPeerVerified(activePeer) ? '✓ Verified (Tap to unverify)' : 'Mark Safety Number as Verified' }}
+        </button>
+        <button type="button" class="btn-secondary" (click)="showSecurityModal.set(false)">
+          Done
+        </button>
+      </div>
+    </div>
   </div>
 }

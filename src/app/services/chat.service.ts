@@ -8,6 +8,8 @@ import {
   bufferToBase64Url,
   isDomainWebAuthnSupported,
 } from '../utils/webauthn';
+import type { E2eeEncryptedBackup, E2eePublicKeyBundle } from '../utils/e2ee-crypto';
+import { E2eeService } from './e2ee.service';
 import {
   AuthResponse,
   ChatMessage,
@@ -20,6 +22,7 @@ import {
 } from '../models/chat.models';
 
 const SESSION_KEY = 'whatschat_session_user_v1';
+const LAST_SESSION_KEY = 'whatschat_last_session_v1';
 const THEME_KEY = 'whatschat_theme_v1';
 
 export function buildConversationId(userA: string, userB: string): string {
@@ -31,10 +34,12 @@ export function buildConversationId(userA: string, userB: string): string {
 })
 export class ChatService {
   private readonly http = inject(HttpClient);
+  readonly e2ee = inject(E2eeService);
   private socket: Socket | null = null;
   private typingTimeout: ReturnType<typeof setTimeout> | null = null;
   private isTypingSent = false;
   private audioCtx: AudioContext | null = null;
+  private loginPassphrase: string | null = null;
 
   readonly callSignal$ = new Subject<{ event: string; payload: unknown }>();
   readonly incomingMessageAlert$ = new Subject<ChatMessage>();
@@ -55,6 +60,11 @@ export class ChatService {
   readonly sessionToken = signal<string | null>(null);
   readonly prefillUsername = signal<string>('');
   readonly pendingChatWith = signal<string | null>(null);
+  readonly pendingCallAction = signal<{
+    callId: string;
+    action: 'accept' | 'decline' | 'open';
+    peerId?: string | null;
+  } | null>(null);
   readonly biometricSupported = signal<boolean>(isDomainWebAuthnSupported());
 
   readonly activePeer = computed<ContactSummary | null>(() => {
@@ -143,19 +153,30 @@ export class ChatService {
 
   private restoreSession(): void {
     try {
+      let fromNotification = false;
       if (typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
         const urlUser = params.get('user')?.trim();
         const chatWith = params.get('chatWith')?.trim();
-        if (urlUser || chatWith) {
+        const callId = params.get('callId')?.trim();
+        const callAction = params.get('callAction')?.trim();
+        if (urlUser || chatWith || callId) {
           window.history.replaceState({}, '', window.location.pathname);
           if (urlUser) this.prefillUsername.set(urlUser);
           if (chatWith) this.pendingChatWith.set(chatWith);
+          if (callId) {
+            const action =
+              callAction === 'accept' || callAction === 'decline' ? callAction : 'open';
+            this.pendingCallAction.set({ callId, action, peerId: chatWith || null });
+          }
           if (urlUser) return;
+          fromNotification = Boolean(chatWith || callId);
         }
       }
 
-      const raw = sessionStorage.getItem(SESSION_KEY);
+      const raw =
+        sessionStorage.getItem(SESSION_KEY) ||
+        (fromNotification ? localStorage.getItem(LAST_SESSION_KEY) : null);
       if (!raw) return;
       const saved = JSON.parse(raw) as { username?: string; sessionToken?: string };
       if (saved?.username && saved?.sessionToken) {
@@ -169,7 +190,9 @@ export class ChatService {
 
   private persistSession(payload: LoginPayload): void {
     try {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(payload));
+      const encoded = JSON.stringify(payload);
+      sessionStorage.setItem(SESSION_KEY, encoded);
+      localStorage.setItem(LAST_SESSION_KEY, encoded);
     } catch {
       // Ignore storage errors
     }
@@ -178,6 +201,7 @@ export class ChatService {
   private clearSession(): void {
     try {
       sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(LAST_SESSION_KEY);
     } catch {
       // Ignore storage errors
     }
@@ -336,15 +360,27 @@ export class ChatService {
   }
 
   private authenticateSocket(payload: LoginPayload): Promise<AuthResponse> {
+    if (payload.password) {
+      this.loginPassphrase = payload.password;
+    }
     return new Promise((resolve) => {
       const socket = this.ensureSocket();
       const visible = typeof document !== 'undefined' ? !document.hidden : true;
-      socket.emit('auth:login', { ...payload, visible }, (res: AuthResponse) => {
+      socket.emit('auth:login', { ...payload, visible }, async (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
+          if (res.sessionToken) {
+            this.sessionToken.set(res.sessionToken);
+          }
           if (res.contacts) {
             this.contacts.set(this.sortContacts(res.contacts));
           }
+          await this.initializeE2eeAfterAuth(
+            res.user,
+            payload.password || this.loginPassphrase || undefined,
+            res.e2eeKeyBackup ?? null
+          );
+          await this.redecryptContacts();
           const active = this.activePeerId();
           if (active) {
             void this.loadConversation(active);
@@ -360,6 +396,8 @@ export class ChatService {
     this.stopTyping();
     this.clearSession();
     this.sessionToken.set(null);
+    this.loginPassphrase = null;
+    this.e2ee.resetSession();
     if (this.socket) {
       this.socket.disconnect();
       this.socket = null;
@@ -399,8 +437,10 @@ export class ChatService {
           `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}`
         )
       );
+      const rawMessages = data.messages || [];
+      const decrypted = await Promise.all(rawMessages.map((m) => this.decryptMessageIfNeeded(m)));
       if (this.activePeerId() === peerId) {
-        this.messages.set(data.messages || []);
+        this.messages.set(decrypted);
       }
     } catch {
       if (this.activePeerId() === peerId) {
@@ -423,6 +463,49 @@ export class ChatService {
     const replyTarget = this.replyingTo();
     this.replyingTo.set(null);
 
+    const builtReply = replyTarget
+      ? {
+          id: replyTarget.id,
+          senderId: replyTarget.senderId,
+          senderName: replyTarget.senderId === me.id ? me.displayName : replyTarget.senderName,
+          text:
+            replyTarget.attachment && !replyTarget.text
+              ? replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
+                ? '🎤 Voice message'
+                : '📷 Photo'
+              : replyTarget.text,
+        }
+      : null;
+
+    const peer = this.activePeer();
+    if (this.e2ee.canEncryptForPeer(peer) && peer?.e2eePublicKey) {
+      const msgType = attachment ? (attachment.kind === 'audio' ? 'audio' : 'image') : 'text';
+      const encryptedPayload = await this.e2ee.encryptChatPayload({
+        senderId: me.id,
+        recipientId: peerId,
+        recipientPublicKey: peer.e2eePublicKey,
+        conversationId: buildConversationId(me.id, peerId),
+        text: trimmed,
+        type: msgType,
+        attachment,
+        replyTo: builtReply,
+      });
+
+      return new Promise((resolve) => {
+        this.socket!.emit(
+          'message:send',
+          {
+            recipientId: peerId,
+            type: msgType,
+            encryptedPayload,
+          },
+          (res: { ok: boolean }) => {
+            resolve(Boolean(res?.ok));
+          }
+        );
+      });
+    }
+
     return new Promise((resolve) => {
       this.socket!.emit(
         'message:send',
@@ -430,19 +513,7 @@ export class ChatService {
           recipientId: peerId,
           text: trimmed,
           attachment,
-          replyTo: replyTarget
-            ? {
-                id: replyTarget.id,
-                senderId: replyTarget.senderId,
-                senderName: replyTarget.senderId === me.id ? me.displayName : replyTarget.senderName,
-                text:
-                  replyTarget.attachment && !replyTarget.text
-                    ? replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
-                      ? '🎤 Voice message'
-                      : '📷 Photo'
-                    : replyTarget.text,
-              }
-            : null,
+          replyTo: builtReply,
         },
         (res: { ok: boolean }) => {
           resolve(Boolean(res?.ok));
@@ -589,14 +660,138 @@ export class ChatService {
       this.socket.emit(
         'user:change-password',
         { currentPassword, newPassword },
-        (res: AuthResponse) => {
+        async (res: AuthResponse) => {
           if (res?.ok && res.user) {
             this.currentUser.set(res.user);
+            this.loginPassphrase = newPassword;
+            await this.e2ee
+              .rewrapBackupWithPassword(newPassword, (pub, backup) =>
+                this.publishE2eeKeys(pub, backup)
+              )
+              .catch(() => false);
           }
           resolve({ ok: Boolean(res?.ok), error: res?.error });
         }
       );
     });
+  }
+
+  async unlockE2eeWithPassword(passphrase: string): Promise<boolean> {
+    const me = this.currentUser();
+    if (!me || !passphrase) return false;
+    const ok = await this.e2ee.unlockWithPassphrase(passphrase, me.e2eePublicKey || null);
+    if (ok) {
+      this.loginPassphrase = passphrase;
+      await this.redecryptLoadedState();
+    }
+    return ok;
+  }
+
+  async importE2eeRecoveryKey(jsonText: string): Promise<boolean> {
+    const ok = await this.e2ee.importRecoveryBundle(jsonText);
+    if (ok) {
+      const pub = this.e2ee.getActivePublicKey();
+      if (pub) {
+        await this.publishE2eeKeys(pub, null);
+      }
+      await this.redecryptLoadedState();
+    }
+    return ok;
+  }
+
+  async rotateE2eeKeys(): Promise<boolean> {
+    const pub = await this.e2ee.rotateKeys(this.loginPassphrase, (nextPub, backup) =>
+      this.publishE2eeKeys(nextPub, backup)
+    );
+    return Boolean(pub);
+  }
+
+  private async initializeE2eeAfterAuth(
+    user: UserProfile,
+    password: string | undefined,
+    serverBackup: E2eeEncryptedBackup | null
+  ): Promise<void> {
+    try {
+      await this.e2ee.ensureInitializedForUser({
+        user,
+        password,
+        backup: serverBackup,
+        publishKeys: (pub, backup) => this.publishE2eeKeys(pub, backup),
+      });
+    } catch {
+      // Non-fatal fallback in insecure/unsupported environments
+    }
+  }
+
+  private async publishE2eeKeys(
+    publicKey: E2eePublicKeyBundle,
+    encryptedBackup: E2eeEncryptedBackup | null
+  ): Promise<void> {
+    if (this.socket?.connected) {
+      await new Promise<void>((resolve) => {
+        this.socket!.emit(
+          'user:set-e2ee-keys',
+          { publicKey, encryptedBackup },
+          (res: AuthResponse) => {
+            if (res?.ok && res.user) {
+              this.currentUser.set(res.user);
+            }
+            resolve();
+          }
+        );
+      });
+      return;
+    }
+
+    const me = this.currentUser();
+    const token = this.sessionToken();
+    if (!me || !token) return;
+    try {
+      const res = await firstValueFrom(
+        this.http.post<AuthResponse>(`${environment.backendUrl}/api/e2ee/keys`, {
+          userId: me.id,
+          sessionToken: token,
+          publicKey,
+          encryptedBackup,
+        })
+      );
+      if (res?.ok && res.user) {
+        this.currentUser.set(res.user);
+      }
+    } catch {
+      // Ignore HTTP key publish error if socket reconnects next
+    }
+  }
+
+  private async decryptMessageIfNeeded(msg: ChatMessage): Promise<ChatMessage> {
+    const me = this.currentUser();
+    if (!me || !msg.encrypted || msg.deletedForEveryone) return msg;
+    const senderPub =
+      msg.senderId === me.id
+        ? this.e2ee.getActivePublicKey() || me.e2eePublicKey || null
+        : this.contacts().find((c) => c.id === msg.senderId)?.e2eePublicKey || null;
+    return this.e2ee.decryptChatMessage(msg, me.id, senderPub);
+  }
+
+  private async redecryptContacts(): Promise<void> {
+    const list = this.contacts();
+    if (list.length === 0) return;
+    const updated = await Promise.all(
+      list.map(async (contact) => {
+        if (!contact.lastMessage?.encrypted) return contact;
+        const decryptedLast = await this.decryptMessageIfNeeded(contact.lastMessage);
+        return { ...contact, lastMessage: decryptedLast };
+      })
+    );
+    this.contacts.set(this.sortContacts(updated));
+  }
+
+  private async redecryptLoadedState(): Promise<void> {
+    await this.redecryptContacts();
+    const active = this.activePeerId();
+    if (active) {
+      await this.loadConversation(active);
+    }
   }
 
   setRequireBiometric(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
@@ -851,11 +1046,15 @@ export class ChatService {
       });
 
     this.contacts.set(this.sortContacts(merged));
+    void this.redecryptContacts();
   }
 
-  private handleIncomingMessage(message: ChatMessage): void {
+  private async handleIncomingMessage(rawMessage: ChatMessage): Promise<void> {
     const me = this.currentUser();
     if (!me) return;
+
+    const message = await this.decryptMessageIfNeeded(rawMessage);
+    if (this.currentUser()?.id !== me.id) return;
 
     const activePeer = this.activePeerId();
     const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
@@ -931,9 +1130,12 @@ export class ChatService {
     );
   }
 
-  private handleMessageUpdated(updated: ChatMessage): void {
+  private async handleMessageUpdated(rawUpdated: ChatMessage): Promise<void> {
     const me = this.currentUser();
     if (!me) return;
+
+    const updated = await this.decryptMessageIfNeeded(rawUpdated);
+    if (this.currentUser()?.id !== me.id) return;
 
     const activePeer = this.activePeerId();
     const activeConvId = activePeer ? buildConversationId(me.id, activePeer) : null;
