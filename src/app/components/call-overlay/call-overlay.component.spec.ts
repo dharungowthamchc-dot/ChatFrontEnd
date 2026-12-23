@@ -100,7 +100,7 @@ describe('CallOverlayComponent', () => {
 
     const audioEl = fixture.componentInstance.remoteAudioRef?.nativeElement;
     expect(call.audioOutputMode()).toBe('normal');
-    expect(audioEl?.volume).toBeCloseTo(0.45, 2);
+    expect(audioEl?.volume).toBeCloseTo(0.75, 2);
 
     await call.toggleSpeakerMode();
     fixture.detectChanges();
@@ -164,5 +164,18 @@ describe('CallOverlayComponent', () => {
     expect(drawer.textContent).toContain('Live Voice Translation');
     expect(drawer.querySelectorAll('select').length).toBe(1);
     expect(drawer.querySelector('input[type="text"]')).toBeNull();
+  });
+
+  it('shows Tap to Hear Voice prompt when browser blocks remote audio autoplay', async () => {
+    const call = TestBed.inject(CallService);
+    call.phase.set('active');
+    call.callType.set('audio');
+    call.audioPlaybackBlocked.set(true);
+
+    const fixture = TestBed.createComponent(CallOverlayComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(fixture.nativeElement.textContent).toContain('Tap to Hear Voice');
   });
 });

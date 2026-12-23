@@ -6,12 +6,131 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-export function supportsEncodedFrameE2ee(): boolean {
-  if (typeof RTCRtpSender === 'undefined' || typeof TransformStream === 'undefined') {
+let cachedMediaWorker: Worker | null = null;
+let mediaWorkerFailed = false;
+
+export function supportsScriptTransformE2ee(): boolean {
+  if (mediaWorkerFailed) return false;
+  if (
+    typeof window === 'undefined' ||
+    typeof Worker === 'undefined' ||
+    typeof RTCRtpSender === 'undefined' ||
+    typeof RTCRtpReceiver === 'undefined'
+  ) {
     return false;
   }
-  const proto = RTCRtpSender.prototype as unknown as { createEncodedStreams?: unknown };
-  return typeof proto.createEncodedStreams === 'function';
+  const hasCtor = typeof (globalThis as { RTCRtpScriptTransform?: unknown }).RTCRtpScriptTransform === 'function';
+  return hasCtor && 'transform' in RTCRtpSender.prototype && 'transform' in RTCRtpReceiver.prototype;
+}
+
+export function supportsLegacyEncodedStreamsE2ee(): boolean {
+  if (
+    typeof RTCRtpSender === 'undefined' ||
+    typeof RTCRtpReceiver === 'undefined' ||
+    typeof TransformStream === 'undefined'
+  ) {
+    return false;
+  }
+  const sProto = RTCRtpSender.prototype as unknown as { createEncodedStreams?: unknown };
+  const rProto = RTCRtpReceiver.prototype as unknown as { createEncodedStreams?: unknown };
+  return (
+    typeof sProto.createEncodedStreams === 'function' &&
+    typeof rProto.createEncodedStreams === 'function'
+  );
+}
+
+export function supportsEncodedFrameE2ee(): boolean {
+  return supportsScriptTransformE2ee() || supportsLegacyEncodedStreamsE2ee();
+}
+
+export function getOrCreateMediaE2eeWorker(): Worker | null {
+  if (!supportsScriptTransformE2ee()) return null;
+  if (cachedMediaWorker) return cachedMediaWorker;
+  try {
+    const workerUrl = new URL('e2ee-media-worker.js', document.baseURI).href;
+    cachedMediaWorker = new Worker(workerUrl);
+    cachedMediaWorker.onerror = () => {
+      mediaWorkerFailed = true;
+      cachedMediaWorker?.terminate();
+      cachedMediaWorker = null;
+    };
+    return cachedMediaWorker;
+  } catch {
+    mediaWorkerFailed = true;
+    return null;
+  }
+}
+
+export function configureMediaWorkerCall(
+  callId: string,
+  mode: 'pending' | 'encrypted' | 'bypass',
+  frameKeyRaw?: Uint8Array | null
+): void {
+  const worker = getOrCreateMediaE2eeWorker();
+  if (!worker || !callId) return;
+  worker.postMessage({
+    type: 'config',
+    callId,
+    mode,
+    frameKeyRaw: frameKeyRaw ? new Uint8Array(frameKeyRaw) : null,
+  });
+}
+
+export function clearMediaWorkerCall(callId: string | null): void {
+  if (!callId || !cachedMediaWorker) return;
+  cachedMediaWorker.postMessage({ type: 'clear', callId });
+}
+
+export function attachSenderScriptTransform(
+  sender: RTCRtpSender,
+  callId: string,
+  directionTag: number,
+  kind: 'audio' | 'video'
+): boolean {
+  const worker = getOrCreateMediaE2eeWorker();
+  const TransformCtor = (
+    globalThis as unknown as {
+      RTCRtpScriptTransform?: new (worker: Worker, options: Record<string, unknown>) => unknown;
+    }
+  ).RTCRtpScriptTransform;
+  if (!worker || typeof TransformCtor !== 'function') return false;
+  try {
+    (sender as unknown as { transform?: unknown }).transform = new TransformCtor(worker, {
+      callId,
+      role: 'sender',
+      directionTag,
+      kind,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function attachReceiverScriptTransform(
+  receiver: RTCRtpReceiver,
+  callId: string,
+  expectedDirectionTag: number,
+  kind: 'audio' | 'video'
+): boolean {
+  const worker = getOrCreateMediaE2eeWorker();
+  const TransformCtor = (
+    globalThis as unknown as {
+      RTCRtpScriptTransform?: new (worker: Worker, options: Record<string, unknown>) => unknown;
+    }
+  ).RTCRtpScriptTransform;
+  if (!worker || typeof TransformCtor !== 'function') return false;
+  try {
+    (receiver as unknown as { transform?: unknown }).transform = new TransformCtor(worker, {
+      callId,
+      role: 'receiver',
+      directionTag: expectedDirectionTag,
+      kind,
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function getUnencryptedPrefixLength(kind: 'audio' | 'video', frameType?: string): number {

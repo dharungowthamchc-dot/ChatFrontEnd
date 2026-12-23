@@ -129,6 +129,19 @@
         </div>
       }
 
+      @if (call.audioPlaybackBlocked()) {
+        <div class="media-notice">
+          <span>Browser paused incoming call voice.</span>
+          <button
+            type="button"
+            class="translate-power-btn on"
+            (click)="call.resumeRemoteAudioPlayback()"
+          >
+            🔊 Tap to Hear Voice
+          </button>
+        </div>
+      }
+
       @if (call.mediaNotice(); as notice) {
         <div class="media-notice">
           <span>{{ notice }}</span>

@@ -61,10 +61,7 @@ export class CallOverlayComponent {
           this.call.attachRemoteAudioElement(remoteAudioEl);
           if (remoteAudioEl.srcObject !== remoteAudio) {
             remoteAudioEl.srcObject = remoteAudio;
-            const playResult = remoteAudioEl.play?.();
-            if (playResult && typeof playResult.catch === 'function') {
-              void playResult.catch(() => undefined);
-            }
+            void this.call.tryPlayRemoteAudio(remoteAudioEl);
           }
         }
       }, 0);

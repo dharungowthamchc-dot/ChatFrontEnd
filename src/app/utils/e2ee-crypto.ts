@@ -245,7 +245,7 @@ export async function deriveCallSessionKeys(
   localCallPrivJwk: JsonWebKey,
   peerCallPubJwk: JsonWebKey,
   callId: string
-): Promise<{ frameKey: CryptoKey; sasCode: string }> {
+): Promise<{ frameKey: CryptoKey; frameKeyRaw: Uint8Array; sasCode: string }> {
   const subtle = getSubtle();
   const [privKey, pubKey] = await Promise.all([
     subtle.importKey('jwk', localCallPrivJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']),
@@ -255,8 +255,8 @@ export async function deriveCallSessionKeys(
   const hkdf = await subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey', 'deriveBits']);
   const salt = toArrayBuffer(TEXT_ENCODER.encode(callId));
 
-  const [frameKey, sasRaw] = await Promise.all([
-    subtle.deriveKey(
+  const [frameKeyBits, sasRaw] = await Promise.all([
+    subtle.deriveBits(
       {
         name: 'HKDF',
         hash: 'SHA-256',
@@ -264,9 +264,7 @@ export async function deriveCallSessionKeys(
         info: toArrayBuffer(TEXT_ENCODER.encode('whatschat-call-frame-aes256gcm-v3')),
       },
       hkdf,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
+      256
     ),
     subtle.deriveBits(
       {
@@ -279,10 +277,18 @@ export async function deriveCallSessionKeys(
       64
     ),
   ]);
+  const frameKeyRaw = new Uint8Array(frameKeyBits);
+  const frameKey = await subtle.importKey(
+    'raw',
+    frameKeyBits,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
   const bytes = new Uint8Array(sasRaw);
   const num = ((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
   const code = String(num % 1000000).padStart(6, '0');
-  return { frameKey, sasCode: `${code.slice(0, 3)} ${code.slice(3)}` };
+  return { frameKey, frameKeyRaw, sasCode: `${code.slice(0, 3)} ${code.slice(3)}` };
 }
 
 async function digestIteratedKeyMaterial(pub: E2eePublicKeyBundle): Promise<string> {
