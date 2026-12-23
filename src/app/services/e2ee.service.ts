@@ -6,6 +6,7 @@ import {
   E2eeEnvelope,
   E2eePrivateKeyBundle,
   E2eePublicKeyBundle,
+  createSignedPreKey,
   decryptE2eeEnvelope,
   decryptKeyBackup,
   deriveCallSecurityCode,
@@ -15,6 +16,15 @@ import {
   formatFingerprintBlocks,
   generateIdentityKeyBundle,
 } from '../utils/e2ee-crypto';
+import {
+  RatchetSessionState,
+  createInitiatorRatchetSession,
+  createResponderRatchetSession,
+  dhThumbprint,
+  ratchetDecryptPayload,
+  ratchetEncryptPayload,
+} from '../utils/e2ee-ratchet';
+import { SecureE2eeVault } from '../utils/e2ee-vault';
 
 const KEY_STORAGE_PREFIX = 'whatschat_e2ee_keys_v2:';
 const VERIFIED_PEERS_PREFIX = 'whatschat_e2ee_verified_v2:';
@@ -43,6 +53,28 @@ export class E2eeService {
   private activePrivateKeys: E2eePrivateKeyBundle | null = null;
   private previousKeysByFp: Record<string, E2eePrivateKeyBundle> = {};
   private pendingBackup: E2eeEncryptedBackup | null = null;
+  private readonly vault = new SecureE2eeVault();
+  private readonly ratchetSessions = new Map<string, RatchetSessionState>();
+  private readonly pendingOutgoingByIv = new Map<
+    string,
+    DecryptedMessagePayload<MessageAttachment, MessageReplyRef>
+  >();
+  private readonly peerLocks = new Map<string, Promise<void>>();
+
+  private async withPeerLock<T>(peerId: string, work: () => Promise<T>): Promise<T> {
+    const prior = this.peerLocks.get(peerId) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((res) => {
+      release = res;
+    });
+    this.peerLocks.set(peerId, prior.then(() => gate));
+    await prior;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
 
   getFormattedFingerprint(): string | null {
     const fp = this.publicFingerprint();
@@ -59,6 +91,9 @@ export class E2eeService {
     this.activePrivateKeys = null;
     this.previousKeysByFp = {};
     this.pendingBackup = null;
+    this.ratchetSessions.clear();
+    this.pendingOutgoingByIv.clear();
+    this.peerLocks.clear();
     this.unlocked.set(false);
     this.needsBackupUnlock.set(false);
     this.publicFingerprint.set(null);
@@ -83,10 +118,36 @@ export class E2eeService {
       stored &&
       (!user.e2eePublicKey || stored.publicKey.fingerprint === user.e2eePublicKey.fingerprint)
     ) {
-      this.setLoadedIdentity(stored);
-      if (!user.e2eePublicKey || (!user.hasE2eeBackup && password)) {
-        const nextBackup = password ? await encryptKeyBackup(stored.privateKeys, password) : null;
-        await publishKeys(stored.publicKey, nextBackup);
+      let current = stored;
+      let needsSpkUpgrade = false;
+      if (!current.publicKey.signedPreKey || !current.privateKeys.spkEncJwk) {
+        const spk = await createSignedPreKey(current.privateKeys.signJwk);
+        current = {
+          ...current,
+          publicKey: {
+            ...current.publicKey,
+            v: 3,
+            alg: 'X3DH+ECDH-P256+ECDSA-P256',
+            signedPreKey: spk.signedPreKey,
+          },
+          privateKeys: {
+            ...current.privateKeys,
+            spkKeyId: spk.spkKeyId,
+            spkEncJwk: spk.spkEncJwk,
+          },
+        };
+        this.saveStoredIdentity(user.id, current);
+        needsSpkUpgrade = true;
+      }
+      this.setLoadedIdentity(current);
+      if (
+        needsSpkUpgrade ||
+        !user.e2eePublicKey ||
+        !user.e2eePublicKey.signedPreKey ||
+        (!user.hasE2eeBackup && password)
+      ) {
+        const nextBackup = password ? await encryptKeyBackup(current.privateKeys, password) : null;
+        await publishKeys(current.publicKey, nextBackup);
       }
       return true;
     }
@@ -202,6 +263,7 @@ export class E2eeService {
     };
     this.saveStoredIdentity(this.activeUserId, next);
     this.setLoadedIdentity(next);
+    this.ratchetSessions.clear();
 
     const backup = passphrase ? await encryptKeyBackup(generated.privateKeys, passphrase) : null;
     await publishKeys(generated.publicKey, backup);
@@ -270,21 +332,53 @@ export class E2eeService {
     recipientPublicKey: E2eePublicKeyBundle;
     conversationId: string;
     text: string;
-    type: 'text' | 'image' | 'audio';
+    type: 'text' | 'image' | 'audio' | 'video' | 'file';
     attachment: MessageAttachment | null;
     replyTo: MessageReplyRef | null;
   }): Promise<E2eeEnvelope> {
     if (!this.activePrivateKeys || !this.activePublicKey) {
       throw new Error('End-to-end encryption keys are locked.');
     }
-    const aad = `whatschat:msg:${options.conversationId}:${options.senderId}:${options.recipientId}:v2`;
     const inner: DecryptedMessagePayload<MessageAttachment, MessageReplyRef> = {
       text: options.text,
       type: options.type,
       attachment: options.attachment,
       replyTo: options.replyTo,
     };
-    return encryptE2eeEnvelope(inner, {
+
+    if (options.recipientPublicKey.signedPreKey && options.recipientId !== options.senderId) {
+      return this.withPeerLock(options.recipientId, async () => {
+        const aad = `whatschat:msg:${options.conversationId}:${options.senderId}:${options.recipientId}:v3`;
+        let session =
+          this.ratchetSessions.get(options.recipientId) ??
+          (await this.vault.loadRatchetSession<RatchetSessionState>(
+            options.senderId,
+            options.recipientId
+          ));
+
+        if (!session || session.peerIdentityFp !== options.recipientPublicKey.fingerprint) {
+          session = await createInitiatorRatchetSession({
+            myPrivateKeys: this.activePrivateKeys!,
+            peerId: options.recipientId,
+            peerPublicKey: options.recipientPublicKey,
+          });
+        }
+
+        const { envelope, nextState } = await ratchetEncryptPayload(session, inner, {
+          senderPrivateKeys: this.activePrivateKeys!,
+          senderFingerprint: this.activePublicKey!.fingerprint,
+          aad,
+        });
+
+        this.ratchetSessions.set(options.recipientId, nextState);
+        await this.vault.saveRatchetSession(options.senderId, options.recipientId, nextState);
+        this.pendingOutgoingByIv.set(envelope.iv, inner);
+        return envelope;
+      });
+    }
+
+    const aad = `whatschat:msg:${options.conversationId}:${options.senderId}:${options.recipientId}:v2`;
+    const envelope = await encryptE2eeEnvelope(inner, {
       senderId: options.senderId,
       senderPrivateKeys: this.activePrivateKeys,
       senderPublicKey: this.activePublicKey,
@@ -292,6 +386,8 @@ export class E2eeService {
       recipientPublicKey: options.recipientPublicKey,
       aad,
     });
+    this.pendingOutgoingByIv.set(envelope.iv, inner);
+    return envelope;
   }
 
   async decryptChatMessage(
@@ -302,6 +398,39 @@ export class E2eeService {
     if (!message.encrypted || message.deletedForEveryone) {
       return message;
     }
+
+    const pendingOut = this.pendingOutgoingByIv.get(message.encrypted.iv);
+    if (pendingOut && message.senderId === viewerUserId) {
+      this.pendingOutgoingByIv.delete(message.encrypted.iv);
+      await this.vault.saveDecryptedMessage(viewerUserId, message.id, pendingOut);
+      return {
+        ...message,
+        text: pendingOut.text || '',
+        type: pendingOut.type || message.type,
+        attachment: pendingOut.attachment || null,
+        replyTo: pendingOut.replyTo || null,
+        isEncrypted: true,
+        e2eeVerified: true,
+        e2eeDecryptFailed: false,
+      };
+    }
+
+    const cached = await this.vault.loadDecryptedMessage<
+      DecryptedMessagePayload<MessageAttachment, MessageReplyRef>
+    >(viewerUserId, message.id);
+    if (cached) {
+      return {
+        ...message,
+        text: cached.text || '',
+        type: cached.type || message.type,
+        attachment: cached.attachment || null,
+        replyTo: cached.replyTo || null,
+        isEncrypted: true,
+        e2eeVerified: true,
+        e2eeDecryptFailed: false,
+      };
+    }
+
     if (!this.activePrivateKeys) {
       return {
         ...message,
@@ -314,8 +443,6 @@ export class E2eeService {
       };
     }
 
-    const aad = `whatschat:msg:${message.conversationId}:${message.senderId}:${message.recipientId}:v2`;
-    const candidates = [this.activePrivateKeys, ...Object.values(this.previousKeysByFp)];
     const rawSenderPub =
       message.senderId === viewerUserId ? this.activePublicKey : senderPublicKey;
     const msgSenderFp = message.encrypted.senderFingerprint;
@@ -344,6 +471,99 @@ export class E2eeService {
       }
     }
 
+    if (Number(message.encrypted.v) >= 3) {
+      if (message.senderId === viewerUserId) {
+        return {
+          ...message,
+          text: '🔐 Sent from another device or session (Forward Secrecy active).',
+          attachment: null,
+          replyTo: null,
+          isEncrypted: true,
+          e2eeVerified: false,
+          e2eeDecryptFailed: true,
+        };
+      }
+
+      const peerId = message.senderId;
+      return this.withPeerLock(peerId, async () => {
+        const cachedInsideLock = await this.vault.loadDecryptedMessage<
+          DecryptedMessagePayload<MessageAttachment, MessageReplyRef>
+        >(viewerUserId, message.id);
+        if (cachedInsideLock) {
+          return {
+            ...message,
+            text: cachedInsideLock.text || '',
+            type: cachedInsideLock.type || message.type,
+            attachment: cachedInsideLock.attachment || null,
+            replyTo: cachedInsideLock.replyTo || null,
+            isEncrypted: true,
+            e2eeVerified: true,
+            e2eeDecryptFailed: false,
+          };
+        }
+
+        const aad = `whatschat:msg:${message.conversationId}:${message.senderId}:${message.recipientId}:v3`;
+        try {
+          let session =
+            this.ratchetSessions.get(peerId) ??
+            (await this.vault.loadRatchetSession<RatchetSessionState>(viewerUserId, peerId));
+
+          const ekThumb = dhThumbprint(message.encrypted!.ekPub);
+          const needsInit =
+            !session ||
+            (effectiveSenderPub && session.peerIdentityFp !== effectiveSenderPub.fingerprint) ||
+            (message.encrypted!.ekPub && session.initEkThumb !== ekThumb);
+
+          if (needsInit) {
+            if (!message.encrypted!.ekPub || !effectiveSenderPub) {
+              throw new Error('Missing X3DH handshake key for session start.');
+            }
+            session = await createResponderRatchetSession({
+              myPrivateKeys: this.activePrivateKeys!,
+              peerId,
+              peerPublicKey: effectiveSenderPub,
+              ekPub: message.encrypted!.ekPub,
+            });
+          }
+
+          const result = await ratchetDecryptPayload<
+            DecryptedMessagePayload<MessageAttachment, MessageReplyRef>
+          >(session!, message.encrypted!, {
+            senderPublicKey: effectiveSenderPub,
+            aad,
+          });
+
+          this.ratchetSessions.set(peerId, result.nextState);
+          await this.vault.saveRatchetSession(viewerUserId, peerId, result.nextState);
+          await this.vault.saveDecryptedMessage(viewerUserId, message.id, result.data);
+
+          return {
+            ...message,
+            text: result.data.text || '',
+            type: result.data.type || message.type,
+            attachment: result.data.attachment || null,
+            replyTo: result.data.replyTo || null,
+            isEncrypted: true,
+            e2eeVerified: result.signatureVerified,
+            e2eeDecryptFailed: false,
+          };
+        } catch {
+          return {
+            ...message,
+            text: '🔒 Encrypted message from an earlier Forward-Secret session.',
+            attachment: null,
+            replyTo: null,
+            isEncrypted: true,
+            e2eeVerified: false,
+            e2eeDecryptFailed: true,
+          };
+        }
+      });
+    }
+
+    const aad = `whatschat:msg:${message.conversationId}:${message.senderId}:${message.recipientId}:v2`;
+    const candidates = [this.activePrivateKeys, ...Object.values(this.previousKeysByFp)];
+
     for (const privCandidate of candidates) {
       try {
         const result = await decryptE2eeEnvelope<
@@ -354,6 +574,7 @@ export class E2eeService {
           senderPublicKey: effectiveSenderPub,
           aad,
         });
+        await this.vault.saveDecryptedMessage(viewerUserId, message.id, result.data);
         return {
           ...message,
           text: result.data.text || '',

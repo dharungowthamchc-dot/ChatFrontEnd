@@ -75,12 +75,14 @@
 
         <div class="stage-badges">
           @if (call.isCallEncrypted()) {
-            <span
-              class="e2ee-call-pill"
-              [title]="call.callSecurityCode() ? 'DTLS-SRTP + E2EE Signaling • Code: ' + call.callSecurityCode() : 'End-to-End Encrypted'"
+            <button
+              type="button"
+              class="e2ee-call-pill clickable"
+              (click)="showDiagnostics.set(!showDiagnostics())"
+              [title]="call.isFrameE2eeActive() ? 'AES-256-GCM Frame E2EE + DTLS-SRTP • Tap for trace' : 'DTLS-SRTP + E2EE Signaling • Tap for trace'"
             >
-              🔐 {{ call.callSecurityCode() ? call.callSecurityCode() : 'E2EE' }}
-            </span>
+              🔐 {{ call.isFrameE2eeActive() ? 'AES-GCM + DTLS' : 'E2EE' }}{{ call.callSecurityCode() ? ' • ' + call.callSecurityCode() : '' }}
+            </button>
           }
           <button
             type="button"
@@ -97,12 +99,32 @@
         </div>
       </header>
 
+      @if (showDiagnostics()) {
+        <div class="call-diag-popover" role="region" aria-label="Call security diagnostics">
+          <div class="diag-head">
+            <strong>🛡️ Call Security &amp; Connection Trace</strong>
+            <button type="button" class="icon-btn" (click)="showDiagnostics.set(false)" aria-label="Close trace">&times;</button>
+          </div>
+          <div class="diag-badges">
+            <span>Frame E2EE: <strong>{{ call.isFrameE2eeActive() ? 'AES-256-GCM Active' : 'DTLS-SRTP Active' }}</strong></span>
+            <span>TURN IP Relay: <strong>{{ call.protectCallIp() && call.hasTurnRelay() ? 'IP Protected (Relay)' : call.hasTurnRelay() ? 'Available (P2P preferred)' : 'STUN P2P only' }}</strong></span>
+          </div>
+          @if (call.callDiagnostics().length > 0) {
+            <ul class="diag-list">
+              @for (line of call.callDiagnostics(); track $index) {
+                <li>{{ line }}</li>
+              }
+            </ul>
+          }
+        </div>
+      }
+
       @if (call.mediaNotice(); as notice) {
         <div class="media-notice">
           <span>{{ notice }}</span>
           @if (call.isHttpOrigin) {
             <a class="notice-link" [href]="call.httpsSwitchUrl">Open HTTPS</a>
-          } @else {
+          } @else if (call.isLocalLanOrigin) {
             <a class="notice-link" [href]="call.caDownloadUrl" download="whatschat-ca.crt">
               Download Local CA Cert
             </a>

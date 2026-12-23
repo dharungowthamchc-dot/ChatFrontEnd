@@ -1010,4 +1010,195 @@ textarea {
   }
 }
 
+.e2ee-call-pill.clickable {
+  cursor: pointer;
+}
+
+.call-diag-popover {
+  margin: 0 16px 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(17, 27, 33, 0.94);
+  border: 1px solid rgba(0, 168, 132, 0.45);
+  color: #e9edef;
+  font-size: 12px;
+  z-index: 4;
+
+  .diag-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+
+  .diag-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 6px;
+    color: #b4c2ca;
+
+    strong {
+      color: #53f2be;
+    }
+  }
+
+  .diag-list {
+    margin: 4px 0 0;
+    padding-left: 16px;
+    max-height: 110px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    color: #8696a0;
+  }
+}
+
+.media-attachment-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+
+.att-save-pill {
+  align-self: flex-start;
+  border: 1px solid var(--wa-border);
+  background: var(--wa-bg-quote);
+  color: var(--wa-text-primary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--wa-accent);
+    color: var(--wa-accent);
+  }
+}
+
+.video-attachment {
+  display: block;
+  max-width: min(290px, 68vw);
+  max-height: 280px;
+  border-radius: 8px;
+  background: #000;
+}
+
+.video-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+
+  .video-name {
+    font-size: 11px;
+    color: var(--wa-text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.file-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 210px;
+  max-width: 310px;
+  padding: 8px 10px;
+  margin-bottom: 4px;
+  border-radius: 10px;
+  background: var(--wa-bg-quote);
+  border: 1px solid var(--wa-border);
+}
+
+.file-ext-badge {
+  min-width: 42px;
+  height: 42px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--wa-accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.file-card-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+
+  strong {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--wa-text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  small {
+    font-size: 11px;
+    color: var(--wa-text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.file-download-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid var(--wa-border);
+  background: var(--wa-bg-panel);
+  color: var(--wa-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+
+  &:hover {
+    background: var(--wa-accent);
+    color: #fff;
+    border-color: var(--wa-accent);
+  }
+}
+
+.workspace-frame .chat-shell {
+  min-height: 0;
+}
+
+.workspace-frame .messages-viewport {
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+.workspace-frame .composer-wrap {
+  flex-shrink: 0;
+  padding-bottom: max(10px, env(safe-area-inset-bottom));
+}
+
+html.keyboard-open .workspace-frame .composer-wrap {
+  padding-bottom: 8px;
+}
+
+@media (max-width: 768px) {
+  .workspace-frame .composer-bar textarea,
+  .workspace-frame .in-chat-search input {
+    font-size: 16px;
+  }
+}
+
+
 

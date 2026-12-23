@@ -1,4 +1,4 @@
-import { Component, ElementRef, ViewChild, effect, inject } from '@angular/core';
+import { Component, ElementRef, ViewChild, effect, inject, signal } from '@angular/core';
 import { CallService } from '../../services/call.service';
 import { getInitials } from '../../utils/formatters';
 
@@ -11,6 +11,7 @@ import { getInitials } from '../../utils/formatters';
 })
 export class CallOverlayComponent {
   readonly call = inject(CallService);
+  readonly showDiagnostics = signal(false);
   getInitials = getInitials;
 
   @ViewChild('localVideo') localVideoRef?: ElementRef<HTMLVideoElement>;

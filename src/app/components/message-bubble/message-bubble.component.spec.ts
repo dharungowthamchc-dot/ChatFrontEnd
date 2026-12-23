@@ -85,4 +85,51 @@ describe('MessageBubbleComponent', () => {
     fixture.detectChanges();
     expect(speedBtn.textContent?.trim()).toBe('1.5x');
   });
+
+  it('renders document file cards for arbitrary file formats with badge, size, and download action', async () => {
+    const fixture = TestBed.createComponent(MessageBubbleComponent);
+    fixture.componentInstance.currentUserId = 'bob';
+    fixture.componentInstance.message = makeMessage({
+      text: '',
+      type: 'file',
+      attachment: {
+        name: 'report.pdf',
+        dataUrl: 'data:application/pdf;base64,JVBERi0xLjQK',
+        mimeType: 'application/pdf',
+        kind: 'file',
+        sizeBytes: 2048,
+      },
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const card = fixture.nativeElement.querySelector('.file-card') as HTMLElement;
+    expect(card).toBeTruthy();
+    expect(card.querySelector('.file-ext-badge')?.textContent?.trim()).toBe('PDF');
+    expect(card.textContent).toContain('report.pdf');
+    expect(card.textContent).toContain('2.0 KB');
+    expect(card.querySelector('.file-download-btn')).toBeTruthy();
+  });
+
+  it('renders inline video player and download button for video attachments', async () => {
+    const fixture = TestBed.createComponent(MessageBubbleComponent);
+    fixture.componentInstance.currentUserId = 'bob';
+    fixture.componentInstance.message = makeMessage({
+      text: '',
+      type: 'video',
+      attachment: {
+        name: 'clip.mp4',
+        dataUrl: 'data:video/mp4;base64,AAAA',
+        mimeType: 'video/mp4',
+        kind: 'video',
+      },
+    });
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const videoEl = fixture.nativeElement.querySelector('video.video-attachment') as HTMLVideoElement;
+    expect(videoEl).toBeTruthy();
+    expect(fixture.nativeElement.textContent).toContain('clip.mp4');
+    expect(fixture.nativeElement.querySelector('.att-save-pill')).toBeTruthy();
+  });
 });

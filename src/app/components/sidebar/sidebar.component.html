@@ -10,7 +10,7 @@
           <strong>{{ me.displayName }}</strong>
           <small>
             @if (chat.connectionState() === 'connected') {
-              &#64;{{ me.username }} • connected
+              &#64;{{ me.username }} • {{ chat.activeSocketCount() > 1 ? chat.activeSocketCount() + ' sockets active' : 'connected (failover standby)' }}
             } @else {
               {{ chat.connectionState() }}...
             }

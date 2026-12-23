@@ -36,72 +36,126 @@
       </div>
     }
 
-    @if (message.attachment && !message.deletedForEveryone) {
-      @if (isAudioAttachment) {
-        <div class="voice-player">
-          <audio
-            #audioPlayer
-            [src]="message.attachment.dataUrl"
-            preload="metadata"
-            (play)="audioPlaying.set(true)"
-            (pause)="audioPlaying.set(false)"
-            (loadedmetadata)="onAudioMetadata()"
-            (timeupdate)="onAudioTimeUpdate()"
-            (ended)="onAudioEnded()"
-          ></audio>
+    @if (message.attachment; as att) {
+      @if (!message.deletedForEveryone) {
+        @if (isAudioAttachment) {
+          <div class="voice-player">
+            <audio
+              #audioPlayer
+              [src]="att.dataUrl"
+              preload="metadata"
+              (play)="audioPlaying.set(true)"
+              (pause)="audioPlaying.set(false)"
+              (loadedmetadata)="onAudioMetadata()"
+              (timeupdate)="onAudioTimeUpdate()"
+              (ended)="onAudioEnded()"
+            ></audio>
 
-          <button
-            type="button"
-            class="voice-play-btn"
-            (click)="toggleAudioPlayback()"
-            [attr.aria-label]="audioPlaying() ? 'Pause voice message' : 'Play voice message'"
-          >
-            @if (audioPlaying()) {
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                <rect x="6" y="4" width="4" height="16" rx="1"/>
-                <rect x="14" y="4" width="4" height="16" rx="1"/>
-              </svg>
-            } @else {
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
-                <polygon points="6 4 20 12 6 20 6 4"/>
-              </svg>
-            }
-          </button>
+            <button
+              type="button"
+              class="voice-play-btn"
+              (click)="toggleAudioPlayback()"
+              [attr.aria-label]="audioPlaying() ? 'Pause voice message' : 'Play voice message'"
+            >
+              @if (audioPlaying()) {
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <rect x="6" y="4" width="4" height="16" rx="1"/>
+                  <rect x="14" y="4" width="4" height="16" rx="1"/>
+                </svg>
+              } @else {
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">
+                  <polygon points="6 4 20 12 6 20 6 4"/>
+                </svg>
+              }
+            </button>
 
-          <div class="voice-track">
-            <input
-              type="range"
-              class="voice-slider"
-              min="0"
-              step="0.1"
-              [max]="effectiveDurationSec || 1"
-              [value]="audioCurrentSec()"
-              (input)="seekAudio($event)"
-              aria-label="Voice message seek"
-            />
-            <div class="voice-times">
-              <span>
-                {{
-                  audioPlaying() || audioCurrentSec() > 0
-                    ? formatAudioDuration(audioCurrentSec())
-                    : formatAudioDuration(effectiveDurationSec)
-                }}
-              </span>
-              <button type="button" class="speed-pill" (click)="cyclePlaybackRate()" title="Playback speed">
-                {{ playbackRate() }}x
+            <div class="voice-track">
+              <input
+                type="range"
+                class="voice-slider"
+                min="0"
+                step="0.1"
+                [max]="effectiveDurationSec || 1"
+                [value]="audioCurrentSec()"
+                (input)="seekAudio($event)"
+                aria-label="Voice message seek"
+              />
+              <div class="voice-times">
+                <span>
+                  {{
+                    audioPlaying() || audioCurrentSec() > 0
+                      ? formatAudioDuration(audioCurrentSec())
+                      : formatAudioDuration(effectiveDurationSec)
+                  }}
+                </span>
+                <button type="button" class="speed-pill" (click)="cyclePlaybackRate()" title="Playback speed">
+                  {{ playbackRate() }}x
+                </button>
+              </div>
+            </div>
+          </div>
+        } @else if (isImageAttachment) {
+          <div class="media-attachment-wrap">
+            <button
+              type="button"
+              class="attachment-btn"
+              (click)="previewImage.emit(att.dataUrl)"
+              title="View image"
+            >
+              <img [src]="att.dataUrl" [alt]="att.name" />
+            </button>
+            <button
+              type="button"
+              class="att-save-pill"
+              (click)="downloadAttachment(att)"
+              [title]="'Save ' + att.name"
+            >
+              ⬇ Save {{ formattedFileSize ? '(' + formattedFileSize + ')' : '' }}
+            </button>
+          </div>
+        } @else if (isVideoAttachment) {
+          <div class="media-attachment-wrap">
+            <video
+              class="video-attachment"
+              [src]="att.dataUrl"
+              controls
+              playsinline
+              preload="metadata"
+            ></video>
+            <div class="video-meta-row">
+              <span class="video-name">{{ att.name }}</span>
+              <button
+                type="button"
+                class="att-save-pill"
+                (click)="downloadAttachment(att)"
+                [title]="'Download ' + att.name"
+              >
+                ⬇ Download {{ formattedFileSize ? '(' + formattedFileSize + ')' : '' }}
               </button>
             </div>
           </div>
-        </div>
-      } @else {
-        <button
-          type="button"
-          class="attachment-btn"
-          (click)="previewImage.emit(message.attachment.dataUrl)"
-          title="View image"
-        >
-          <img [src]="message.attachment.dataUrl" [alt]="message.attachment.name" />
-        </button>
+        } @else {
+          <div class="file-card">
+            <span class="file-ext-badge">{{ fileExtensionLabel }}</span>
+            <div class="file-card-info">
+              <strong [title]="att.name">{{ att.name }}</strong>
+              <small>{{ formattedFileSize || att.mimeType || 'Document' }}</small>
+            </div>
+            <button
+              type="button"
+              class="file-download-btn"
+              (click)="downloadAttachment(att)"
+              [title]="'Download ' + att.name"
+              aria-label="Download file"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+            </button>
+          </div>
+        }
       }
     }
 

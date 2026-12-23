@@ -39,7 +39,8 @@ export interface MessageAttachment {
   name: string;
   dataUrl: string;
   mimeType: string;
-  kind?: 'image' | 'audio';
+  kind?: 'image' | 'audio' | 'video' | 'file';
+  sizeBytes?: number;
   durationSeconds?: number;
 }
 
@@ -57,7 +58,7 @@ export interface ChatMessage {
   senderName: string;
   recipientId: string;
   text: string;
-  type: 'text' | 'image' | 'audio' | 'system';
+  type: 'text' | 'image' | 'audio' | 'video' | 'file' | 'system';
   replyTo: MessageReplyRef | null;
   attachment: MessageAttachment | null;
   encrypted?: E2eeEnvelope | null;

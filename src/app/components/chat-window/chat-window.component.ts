@@ -19,9 +19,13 @@ import { ChatMessage, MessageAttachment, UserProfile } from '../../models/chat.m
 import { formatFingerprintBlocks } from '../../utils/e2ee-crypto';
 import { MessageBubbleComponent } from '../message-bubble/message-bubble.component';
 import {
+  classifyAttachmentMime,
+  formatAttachmentLabel,
   formatAudioDuration,
   formatDateDivider,
+  formatFileSize,
   formatLastSeen,
+  getFileExtensionLabel,
   getInitials,
   isSameDay,
 } from '../../utils/formatters';
@@ -52,6 +56,12 @@ export class ChatWindowComponent implements OnDestroy {
   private prevLastMsgId: string | null = null;
   private prevMessageCount = 0;
   private preservingScrollAnchor = false;
+  private composerFocused = false;
+  private readonly handleViewportResize = () => {
+    if (this.composerFocused || this.isNearBottom()) {
+      setTimeout(() => this.scrollToBottom(), 40);
+    }
+  };
 
   readonly draft = signal('');
   readonly pendingAttachment = signal<MessageAttachment | null>(null);
@@ -79,6 +89,9 @@ export class ChatWindowComponent implements OnDestroy {
   formatLastSeen = formatLastSeen;
   formatDateDivider = formatDateDivider;
   formatAudioDuration = formatAudioDuration;
+  formatAttachmentLabel = formatAttachmentLabel;
+  formatFileSize = formatFileSize;
+  getFileExtensionLabel = getFileExtensionLabel;
 
   readonly displayedMessages = computed<ChatMessage[]>(() => {
     const q = this.inChatQuery().trim().toLowerCase();
@@ -126,10 +139,30 @@ export class ChatWindowComponent implements OnDestroy {
         setTimeout(() => this.scrollToBottom(), 20);
       }
     });
+
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      window.visualViewport.addEventListener('resize', this.handleViewportResize);
+    }
   }
 
   ngOnDestroy(): void {
     this.cancelRecording();
+    if (typeof window !== 'undefined' && window.visualViewport) {
+      window.visualViewport.removeEventListener('resize', this.handleViewportResize);
+    }
+  }
+
+  onComposerFocus(): void {
+    this.composerFocused = true;
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
+    setTimeout(() => this.scrollToBottom(), 60);
+    setTimeout(() => this.scrollToBottom(), 260);
+  }
+
+  onComposerBlur(): void {
+    this.composerFocused = false;
   }
 
   shouldShowDateDivider(index: number, list: ChatMessage[]): boolean {
@@ -331,28 +364,29 @@ export class ChatWindowComponent implements OnDestroy {
     if (!file) return;
 
     this.attachmentError.set(null);
-    const allowedImages = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
-    const allowedAudio = ['audio/mpeg', 'audio/wav', 'audio/ogg', 'audio/webm', 'audio/mp4', 'audio/x-m4a'];
-    const isImage = allowedImages.includes(file.type);
-    const isAudio = allowedAudio.includes(file.type);
-
-    if (!isImage && !isAudio) {
-      this.attachmentError.set('Select a PNG/JPEG/GIF/WebP image or MP3/WAV/OGG/WebM/M4A audio file.');
-      return;
-    }
-    if (file.size > 2.1 * 1024 * 1024) {
-      this.attachmentError.set('Attachment must be under 2.1 MB.');
+    if (file.size > 4 * 1024 * 1024) {
+      this.attachmentError.set('Attachment must be 4 MB or smaller.');
       return;
     }
 
+    const mimeType = file.type || 'application/octet-stream';
+    const kind = classifyAttachmentMime(mimeType);
     const reader = new FileReader();
     reader.onload = () => {
+      let dataUrl = String(reader.result || '');
+      if (dataUrl.startsWith('data:;base64,')) {
+        dataUrl = `data:${mimeType};base64,${dataUrl.slice('data:;base64,'.length)}`;
+      }
       this.pendingAttachment.set({
-        name: file.name,
-        dataUrl: String(reader.result || ''),
-        mimeType: file.type,
-        kind: isAudio ? 'audio' : 'image',
+        name: file.name || 'attachment',
+        dataUrl,
+        mimeType,
+        kind,
+        sizeBytes: file.size,
       });
+    };
+    reader.onerror = () => {
+      this.attachmentError.set('Failed to read selected file.');
     };
     reader.readAsDataURL(file);
   }

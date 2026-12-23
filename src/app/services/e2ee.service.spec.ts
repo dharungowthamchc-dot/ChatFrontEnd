@@ -104,4 +104,83 @@ describe('E2eeService lifecycle, key backup unlock, and peer verification', () =
     expect(decryptedOld.isEncrypted).toBe(true);
     expect(decryptedOld.text).toBe('Before rotation secret');
   });
+
+  it('runs end-to-end v3 Double Ratchet exchanges cleanly between two E2eeService instances', async () => {
+    const aliceSvc = new E2eeService();
+    const bobSvc = new E2eeService();
+    const aliceUser: UserProfile = {
+      id: 'alice',
+      username: 'alice',
+      displayName: 'Alice',
+      phone: '',
+      about: '',
+      avatarColor: '#7c5dfa',
+      isBot: false,
+      online: true,
+      lastSeen: new Date().toISOString(),
+    };
+    const bobUser: UserProfile = {
+      id: 'bob',
+      username: 'bob',
+      displayName: 'Bob',
+      phone: '',
+      about: '',
+      avatarColor: '#0088cc',
+      isBot: false,
+      online: true,
+      lastSeen: new Date().toISOString(),
+    };
+
+    await aliceSvc.ensureInitializedForUser({
+      user: aliceUser,
+      password: 'alicePass!',
+      publishKeys: async (pub) => {
+        aliceUser.e2eePublicKey = pub;
+      },
+    });
+    await bobSvc.ensureInitializedForUser({
+      user: bobUser,
+      password: 'bobPass!',
+      publishKeys: async (pub) => {
+        bobUser.e2eePublicKey = pub;
+      },
+    });
+
+    const env1 = await aliceSvc.encryptChatPayload({
+      senderId: 'alice',
+      recipientId: 'bob',
+      recipientPublicKey: bobUser.e2eePublicKey!,
+      conversationId: 'alice:bob',
+      text: 'Hello via X3DH Double Ratchet',
+      type: 'text',
+      attachment: null,
+      replyTo: null,
+    });
+    expect(env1.v).toBe(3);
+
+    const bobDecrypted = await bobSvc.decryptChatMessage(
+      {
+        id: 'ratchet-msg-1',
+        conversationId: 'alice:bob',
+        senderId: 'alice',
+        senderName: 'Alice',
+        recipientId: 'bob',
+        text: '',
+        type: 'text',
+        replyTo: null,
+        attachment: null,
+        encrypted: env1,
+        reactions: [],
+        status: 'delivered',
+        isBotReply: false,
+        deletedForEveryone: false,
+        createdAt: new Date().toISOString(),
+      },
+      'bob',
+      aliceUser.e2eePublicKey || null
+    );
+    expect(bobDecrypted.text).toBe('Hello via X3DH Double Ratchet');
+    expect(bobDecrypted.e2eeVerified).toBe(true);
+    expect(bobDecrypted.e2eeDecryptFailed).toBe(false);
+  });
 });

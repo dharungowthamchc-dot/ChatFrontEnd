@@ -4,6 +4,7 @@ import { Subscription, firstValueFrom } from 'rxjs';
 import { ChatService } from './chat.service';
 import { environment } from '../../environments/environment';
 import { base64UrlToUint8Array } from '../utils/webauthn';
+import { formatAttachmentLabel } from '../utils/formatters';
 
 const AUTH_META_CACHE = 'whatschat-push-meta-v1';
 const PROMPT_DISMISSED_KEY = 'whatschat_push_prompt_dismissed_v1';
@@ -107,9 +108,7 @@ export class PushService implements OnDestroy {
       this.chat.incomingMessageAlert$.subscribe((msg) => {
         const body =
           msg.attachment && !msg.text
-            ? msg.type === 'audio'
-              ? '🎤 Voice message'
-              : '📷 Photo'
+            ? formatAttachmentLabel(msg.attachment, msg.type)
             : msg.text;
         const title = msg.senderName || 'New message';
 

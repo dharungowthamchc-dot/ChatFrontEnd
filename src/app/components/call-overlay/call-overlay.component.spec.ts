@@ -114,4 +114,21 @@ describe('CallOverlayComponent', () => {
     fixture.detectChanges();
     expect(localSlotBefore.classList.contains('slot-main')).toBe(true);
   });
+
+  it('omits local CA certificate download link on non-LAN HTTPS origins', async () => {
+    const call = TestBed.inject(CallService);
+    (call as unknown as { isLocalLanOrigin: boolean }).isLocalLanOrigin = false;
+    (call as unknown as { isHttpOrigin: boolean }).isHttpOrigin = false;
+    call.phase.set('active');
+    call.callType.set('video');
+    call.mediaNotice.set('Browser blocked camera/mic — allow permissions in browser settings.');
+
+    const fixture = TestBed.createComponent(CallOverlayComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const noticeEl = fixture.nativeElement.querySelector('.media-notice') as HTMLElement;
+    expect(noticeEl).toBeTruthy();
+    expect(noticeEl.textContent).not.toContain('Download Local CA Cert');
+  });
 });

@@ -223,6 +223,20 @@
           </div>
         </div>
 
+        <div class="security-block">
+          <label class="check-row">
+            <input
+              type="checkbox"
+              [ngModel]="call.protectCallIp()"
+              (ngModelChange)="call.setProtectCallIp($event)"
+            />
+            <span>Protect IP address in calls (Force TURN relay when configured)</span>
+          </label>
+          <small class="bio-note">
+            All P2P chats use X3DH + Double Ratchet (v3) forward-secret keys &amp; video calls add AES-256-GCM frame E2EE on compatible browsers.
+          </small>
+        </div>
+
         @if (securityMsg()) {
           <div class="info-box">{{ securityMsg() }}</div>
         }

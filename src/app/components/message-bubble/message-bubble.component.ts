@@ -8,8 +8,14 @@ import {
   ViewChild,
   signal,
 } from '@angular/core';
-import { ChatMessage } from '../../models/chat.models';
-import { formatAudioDuration, formatShortTime } from '../../utils/formatters';
+import { ChatMessage, MessageAttachment } from '../../models/chat.models';
+import {
+  classifyAttachmentMime,
+  formatAudioDuration,
+  formatFileSize,
+  formatShortTime,
+  getFileExtensionLabel,
+} from '../../utils/formatters';
 
 interface GroupedReaction {
   emoji: string;
@@ -62,8 +68,77 @@ export class MessageBubbleComponent implements OnDestroy {
     return (
       this.message.type === 'audio' ||
       att.kind === 'audio' ||
-      Boolean(att.mimeType?.startsWith('audio/'))
+      classifyAttachmentMime(att.mimeType) === 'audio'
     );
+  }
+
+  get isImageAttachment(): boolean {
+    const att = this.message.attachment;
+    if (!att) return false;
+    return (
+      !this.isAudioAttachment &&
+      (att.kind === 'image' || classifyAttachmentMime(att.mimeType) === 'image')
+    );
+  }
+
+  get isVideoAttachment(): boolean {
+    const att = this.message.attachment;
+    if (!att) return false;
+    return (
+      !this.isAudioAttachment &&
+      !this.isImageAttachment &&
+      (att.kind === 'video' || classifyAttachmentMime(att.mimeType) === 'video')
+    );
+  }
+
+  get fileExtensionLabel(): string {
+    const att = this.message.attachment;
+    return getFileExtensionLabel(att?.name, att?.mimeType);
+  }
+
+  get formattedFileSize(): string {
+    const att = this.message.attachment;
+    if (!att) return '';
+    if (att.sizeBytes) return formatFileSize(att.sizeBytes);
+    const idx = att.dataUrl?.indexOf(';base64,') ?? -1;
+    if (idx !== -1) {
+      const b64 = att.dataUrl.slice(idx + 8);
+      return formatFileSize(Math.floor((b64.replace(/=+$/, '').length * 3) / 4));
+    }
+    return '';
+  }
+
+  downloadAttachment(att: MessageAttachment): void {
+    const fileName = att.name || 'download';
+    try {
+      const idx = att.dataUrl.indexOf(';base64,');
+      if (att.dataUrl.startsWith('data:') && idx !== -1) {
+        const mime = att.dataUrl.slice(5, idx) || att.mimeType || 'application/octet-stream';
+        const binStr = atob(att.dataUrl.slice(idx + 8));
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i += 1) {
+          bytes[i] = binStr.charCodeAt(i);
+        }
+        const blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+        this.triggerDownloadLink(blobUrl, fileName);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+        return;
+      }
+    } catch {
+      // Fallback to direct anchor href
+    }
+    this.triggerDownloadLink(att.dataUrl, fileName);
+  }
+
+  private triggerDownloadLink(href: string, fileName: string): void {
+    if (typeof document === 'undefined') return;
+    const link = document.createElement('a');
+    link.href = href;
+    link.download = fileName;
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
   }
 
   get effectiveDurationSec(): number {

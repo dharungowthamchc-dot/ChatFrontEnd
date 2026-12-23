@@ -316,9 +316,7 @@
             <span>
               {{
                 replyTarget.attachment && !replyTarget.text
-                  ? (replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
-                      ? '🎤 Voice message'
-                      : '📷 Photo')
+                  ? formatAttachmentLabel(replyTarget.attachment, replyTarget.type)
                   : replyTarget.text
               }}
             </span>
@@ -329,10 +327,16 @@
 
       @if (pendingAttachment(); as att) {
         <div class="attachment-preview">
-          @if (att.kind === 'audio') {
-            <span class="audio-chip">🎤 Audio ready</span>
-          } @else {
+          @if (att.kind === 'image') {
             <img [src]="att.dataUrl" [alt]="att.name" />
+          } @else if (att.kind === 'audio') {
+            <span class="audio-chip">🎤 Audio ready</span>
+          } @else if (att.kind === 'video') {
+            <span class="audio-chip">🎬 Video ready</span>
+          } @else {
+            <span class="audio-chip">
+              📎 {{ getFileExtensionLabel(att.name, att.mimeType) }}{{ att.sizeBytes ? ' • ' + formatFileSize(att.sizeBytes) : '' }}
+            </span>
           }
           <span>{{ att.name }}</span>
           <button type="button" class="icon-btn" (click)="pendingAttachment.set(null)" aria-label="Remove attachment">&times;</button>
@@ -396,7 +400,6 @@
           <input
             #filePicker
             type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp,audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4"
             hidden
             (change)="onFileSelected($event)"
           />
@@ -404,8 +407,8 @@
             type="button"
             class="icon-btn"
             (click)="filePicker.click()"
-            title="Attach image or audio"
-            aria-label="Attach image or audio"
+            title="Attach any file, photo, video, or audio"
+            aria-label="Attach any file, photo, video, or audio"
           >
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
@@ -426,9 +429,12 @@
           <textarea
             #composerInput
             rows="1"
+            enterkeyhint="send"
             placeholder="Type a message (Enter to send)"
             [ngModel]="draft()"
             (ngModelChange)="onDraftInput($event)"
+            (focus)="onComposerFocus()"
+            (blur)="onComposerBlur()"
             (keydown)="onComposerKeydown($event)"
           ></textarea>
 

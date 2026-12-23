@@ -1,9 +1,16 @@
+export interface E2eeSignedPreKey {
+  keyId: string;
+  encJwk: JsonWebKey;
+  sig: string;
+}
+
 export interface E2eePublicKeyBundle {
   v: number;
   alg: string;
   encJwk: JsonWebKey;
   signJwk: JsonWebKey;
   fingerprint: string;
+  signedPreKey?: E2eeSignedPreKey | null;
   retiredSignKeys?: Array<{ fingerprint: string; signJwk: JsonWebKey }>;
   updatedAt: string;
 }
@@ -12,6 +19,8 @@ export interface E2eePrivateKeyBundle {
   encJwk: JsonWebKey;
   signJwk: JsonWebKey;
   fingerprint: string;
+  spkKeyId?: string;
+  spkEncJwk?: JsonWebKey;
 }
 
 export interface E2eeEncryptedBackup {
@@ -33,17 +42,22 @@ export interface E2eeWrappedKey {
 export interface E2eeEnvelope {
   v: number;
   alg: string;
-  epk: JsonWebKey;
+  epk?: JsonWebKey;
   iv: string;
   ciphertext: string;
-  wrappedKeys: Record<string, E2eeWrappedKey>;
+  wrappedKeys?: Record<string, E2eeWrappedKey>;
+  dhPub?: JsonWebKey;
+  n?: number;
+  pn?: number;
+  ekPub?: JsonWebKey;
+  spkId?: string | null;
   senderFingerprint?: string | null;
   sig?: string | null;
 }
 
 export interface DecryptedMessagePayload<TAttachment = unknown, TReply = unknown> {
   text: string;
-  type: 'text' | 'image' | 'audio';
+  type: 'text' | 'image' | 'audio' | 'video' | 'file';
   attachment: TAttachment | null;
   replyTo: TReply | null;
 }
@@ -108,35 +122,167 @@ export async function generateIdentityKeyBundle(): Promise<{
   privateKeys: E2eePrivateKeyBundle;
 }> {
   const subtle = getSubtle();
-  const [encPair, signPair] = await Promise.all([
+  const [encPair, signPair, spkPair] = await Promise.all([
     subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits', 'deriveKey']),
     subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']),
+    subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']),
   ]);
 
-  const [encPubJwk, encPrivJwk, signPubJwk, signPrivJwk] = await Promise.all([
+  const [encPubJwk, encPrivJwk, signPubJwk, signPrivJwk, spkPubJwk, spkPrivJwk] = await Promise.all([
     subtle.exportKey('jwk', encPair.publicKey),
     subtle.exportKey('jwk', encPair.privateKey),
     subtle.exportKey('jwk', signPair.publicKey),
     subtle.exportKey('jwk', signPair.privateKey),
+    subtle.exportKey('jwk', spkPair.publicKey),
+    subtle.exportKey('jwk', spkPair.privateKey),
   ]);
 
   const fingerprint = await computeFingerprint(encPubJwk, signPubJwk);
+  const spkKeyId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)));
+  const spkTranscript = TEXT_ENCODER.encode(`whatschat-spk-v3|${spkKeyId}|${spkPubJwk.x || ''}.${spkPubJwk.y || ''}`);
+  const spkSigBytes = new Uint8Array(
+    await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signPair.privateKey, toArrayBuffer(spkTranscript))
+  );
 
   return {
     publicKey: {
-      v: 2,
-      alg: 'ECDH-P256+ECDSA-P256',
+      v: 3,
+      alg: 'X3DH+ECDH-P256+ECDSA-P256',
       encJwk: encPubJwk,
       signJwk: signPubJwk,
       fingerprint,
+      signedPreKey: {
+        keyId: spkKeyId,
+        encJwk: spkPubJwk,
+        sig: bytesToBase64(spkSigBytes),
+      },
       updatedAt: new Date().toISOString(),
     },
     privateKeys: {
       encJwk: encPrivJwk,
       signJwk: signPrivJwk,
       fingerprint,
+      spkKeyId,
+      spkEncJwk: spkPrivJwk,
     },
   };
+}
+
+export async function createSignedPreKey(signPrivJwk: JsonWebKey): Promise<{
+  signedPreKey: E2eeSignedPreKey;
+  spkKeyId: string;
+  spkEncJwk: JsonWebKey;
+}> {
+  const subtle = getSubtle();
+  const [spkPair, signKey] = await Promise.all([
+    subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']),
+    subtle.importKey('jwk', signPrivJwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']),
+  ]);
+  const [spkPubJwk, spkPrivJwk] = await Promise.all([
+    subtle.exportKey('jwk', spkPair.publicKey),
+    subtle.exportKey('jwk', spkPair.privateKey),
+  ]);
+  const spkKeyId = bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)));
+  const spkTranscript = TEXT_ENCODER.encode(
+    `whatschat-spk-v3|${spkKeyId}|${spkPubJwk.x || ''}.${spkPubJwk.y || ''}`
+  );
+  const spkSigBytes = new Uint8Array(
+    await subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, signKey, toArrayBuffer(spkTranscript))
+  );
+  return {
+    spkKeyId,
+    spkEncJwk: spkPrivJwk,
+    signedPreKey: {
+      keyId: spkKeyId,
+      encJwk: spkPubJwk,
+      sig: bytesToBase64(spkSigBytes),
+    },
+  };
+}
+
+export async function verifySignedPreKey(
+  signPubJwk: JsonWebKey,
+  spk: E2eeSignedPreKey | null | undefined
+): Promise<boolean> {
+  if (!spk?.keyId || !spk.encJwk || !spk.sig) return false;
+  try {
+    const subtle = getSubtle();
+    const verifyKey = await subtle.importKey(
+      'jwk',
+      signPubJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const spkTranscript = TEXT_ENCODER.encode(
+      `whatschat-spk-v3|${spk.keyId}|${spk.encJwk.x || ''}.${spk.encJwk.y || ''}`
+    );
+    return await subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      verifyKey,
+      toArrayBuffer(base64ToBytes(spk.sig)),
+      toArrayBuffer(spkTranscript)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function generateCallEphemeralKeyPair(): Promise<{
+  pubJwk: JsonWebKey;
+  privJwk: JsonWebKey;
+}> {
+  const subtle = getSubtle();
+  const pair = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const [pubJwk, privJwk] = await Promise.all([
+    subtle.exportKey('jwk', pair.publicKey),
+    subtle.exportKey('jwk', pair.privateKey),
+  ]);
+  return { pubJwk, privJwk };
+}
+
+export async function deriveCallSessionKeys(
+  localCallPrivJwk: JsonWebKey,
+  peerCallPubJwk: JsonWebKey,
+  callId: string
+): Promise<{ frameKey: CryptoKey; sasCode: string }> {
+  const subtle = getSubtle();
+  const [privKey, pubKey] = await Promise.all([
+    subtle.importKey('jwk', localCallPrivJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']),
+    subtle.importKey('jwk', peerCallPubJwk, { name: 'ECDH', namedCurve: 'P-256' }, false, []),
+  ]);
+  const sharedBits = await subtle.deriveBits({ name: 'ECDH', public: pubKey }, privKey, 256);
+  const hkdf = await subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey', 'deriveBits']);
+  const salt = toArrayBuffer(TEXT_ENCODER.encode(callId));
+
+  const [frameKey, sasRaw] = await Promise.all([
+    subtle.deriveKey(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt,
+        info: toArrayBuffer(TEXT_ENCODER.encode('whatschat-call-frame-aes256gcm-v3')),
+      },
+      hkdf,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    ),
+    subtle.deriveBits(
+      {
+        name: 'HKDF',
+        hash: 'SHA-256',
+        salt,
+        info: toArrayBuffer(TEXT_ENCODER.encode('whatschat-call-sas-v3')),
+      },
+      hkdf,
+      64
+    ),
+  ]);
+  const bytes = new Uint8Array(sasRaw);
+  const num = ((bytes[0] << 24) >>> 0) + (bytes[1] << 16) + (bytes[2] << 8) + bytes[3];
+  const code = String(num % 1000000).padStart(6, '0');
+  return { frameKey, sasCode: `${code.slice(0, 3)} ${code.slice(3)}` };
 }
 
 async function digestIteratedKeyMaterial(pub: E2eePublicKeyBundle): Promise<string> {
@@ -370,6 +516,10 @@ export async function decryptE2eeEnvelope<T = DecryptedMessagePayload>(
   }
 ): Promise<{ data: T; signatureVerified: boolean }> {
   const subtle = getSubtle();
+  if (!envelope.epk) {
+    throw new Error('Missing ephemeral key on encrypted envelope.');
+  }
+  const epk = envelope.epk;
   const ciphertextBytes = base64ToBytes(envelope.ciphertext);
   let signatureVerified = false;
 
@@ -380,7 +530,7 @@ export async function decryptE2eeEnvelope<T = DecryptedMessagePayload>(
     const transcript = await buildSignatureTranscript(
       options.aad,
       envelope.iv,
-      envelope.epk,
+      epk,
       ciphertextBytes
     );
     const verifyKey = await subtle.importKey(
@@ -409,7 +559,7 @@ export async function decryptE2eeEnvelope<T = DecryptedMessagePayload>(
 
   const unwrapKey = await deriveUnwrapKeyFromEcdh(
     options.viewerPrivateKeys.encJwk,
-    envelope.epk,
+    epk,
     options.viewerUserId
   );
   const wrapAad = toArrayBuffer(TEXT_ENCODER.encode(`${options.aad}|${options.viewerUserId}`));

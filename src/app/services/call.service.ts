@@ -1,10 +1,24 @@
 import { Injectable, OnDestroy, computed, inject, signal } from '@angular/core';
-import { Subscription } from 'rxjs';
+import { HttpClient } from '@angular/common/http';
+import { Subscription, firstValueFrom } from 'rxjs';
 import { ChatService } from './chat.service';
 import { E2eeService } from './e2ee.service';
-import type { E2eeEnvelope, E2eePublicKeyBundle } from '../utils/e2ee-crypto';
+import {
+  E2eeEnvelope,
+  E2eePublicKeyBundle,
+  deriveCallSessionKeys,
+  generateCallEphemeralKeyPair,
+} from '../utils/e2ee-crypto';
+import {
+  MediaFrameCipherBox,
+  attachReceiverFrameDecryption,
+  attachSenderFrameEncryption,
+  supportsEncodedFrameE2ee,
+} from '../utils/e2ee-media';
 import { UserProfile } from '../models/chat.models';
 import { environment } from '../../environments/environment';
+
+const PROTECT_CALL_IP_KEY = 'whatschat_protect_call_ip_v1';
 
 export type CallPhase = 'idle' | 'outgoing' | 'incoming' | 'connecting' | 'active';
 export type CallType = 'video' | 'audio';
@@ -26,11 +40,16 @@ const AUDIO_CONSTRAINTS: MediaTrackConstraints = {
   providedIn: 'root',
 })
 export class CallService implements OnDestroy {
+  private readonly http = inject(HttpClient);
   private readonly chat = inject(ChatService);
   private readonly e2ee = inject(E2eeService);
   private readonly sub: Subscription;
 
   private pc: RTCPeerConnection | null = null;
+  private activeIceServers: RTCIceServer[] = RTC_CONFIG.iceServers || [];
+  private localCallEpk: { pubJwk: JsonWebKey; privJwk: JsonWebKey } | null = null;
+  private frameCipherBox: MediaFrameCipherBox = { mode: 'bypass', frameKey: null };
+  private wrappedReceivers = new WeakSet<RTCRtpReceiver>();
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private durationInterval: ReturnType<typeof setInterval> | null = null;
   private ringtoneInterval: ReturnType<typeof setInterval> | null = null;
@@ -40,6 +59,7 @@ export class CallService implements OnDestroy {
   private screenStream: MediaStream | null = null;
   private remoteAudioElement: HTMLAudioElement | null = null;
   private currentVideoDeviceId: string | null = null;
+  private sendDirTag: 1 | 2 = 1;
   private readonly handleUserGesture = () => {
     this.unlockAudioContext();
   };
@@ -64,10 +84,23 @@ export class CallService implements OnDestroy {
   readonly elapsedSeconds = signal<number>(0);
   readonly callSecurityCode = signal<string | null>(null);
   readonly isCallEncrypted = signal<boolean>(false);
+  readonly isFrameE2eeActive = signal<boolean>(false);
+  readonly hasTurnRelay = signal<boolean>(false);
+  readonly protectCallIp = signal<boolean>(this.loadProtectCallIp());
+  readonly callDiagnostics = signal<string[]>([]);
 
   readonly isSecureContext = typeof window !== 'undefined' ? window.isSecureContext : true;
   readonly isHttpOrigin =
     typeof window !== 'undefined' ? window.location.protocol === 'http:' : false;
+  readonly isLocalLanOrigin =
+    typeof window !== 'undefined'
+      ? /^(localhost|127\.0\.0\.1|::1|\[::1\]|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/i.test(
+          window.location.hostname
+        ) || window.location.hostname.endsWith('.local')
+      : false;
+  readonly canScreenShare =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
   readonly httpsSwitchUrl = environment.backendUrl.startsWith('https://')
     ? environment.backendUrl
     : typeof window !== 'undefined'
@@ -142,11 +175,14 @@ export class CallService implements OnDestroy {
 
     this.callError.set(null);
     this.mediaNotice.set(null);
+    this.callDiagnostics.set([]);
     this.callType.set(type);
     this.peer.set(targetPeer);
     this.remoteVideoEnabled.set(type === 'video');
     this.remoteAudioEnabled.set(true);
     this.phase.set('outgoing');
+
+    void this.prepareCallCryptoAndIce();
 
     const media = await this.acquireLocalMedia(type === 'video');
     if (this.phase() !== 'outgoing') {
@@ -188,6 +224,8 @@ export class CallService implements OnDestroy {
     this.stopRingtone();
     this.phase.set('connecting');
 
+    await this.prepareCallCryptoAndIce();
+
     const wantVideo = this.callType() === 'video';
     const media = await this.acquireLocalMedia(wantVideo);
     if (this.phase() !== 'connecting') {
@@ -195,7 +233,6 @@ export class CallService implements OnDestroy {
       return;
     }
     this.localStream.set(media);
-    this.createPeerConnection(activeId, false);
 
     this.chat.emitCallSignal<{ ok: boolean; error?: string }>(
       'call:accept',
@@ -391,15 +428,26 @@ export class CallService implements OnDestroy {
       await this.stopScreenShare();
       return;
     }
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia || !this.pc) {
+    if (!this.pc) return;
+    if (!this.isSecureContext) {
       this.mediaNotice.set('Screen sharing requires HTTPS or localhost.');
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      this.mediaNotice.set(
+        'Mobile browsers block full-screen capture here (supported on desktop browsers or Android 14+ Chrome). Tap Switch Camera to show your back camera instead.'
+      );
       return;
     }
 
     try {
-      const display = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: true });
       const screenTrack = display.getVideoTracks()[0];
-      if (!screenTrack) return;
+      if (!screenTrack) {
+        this.stopStream(display);
+        this.mediaNotice.set('No screen video track was returned by your device.');
+        return;
+      }
 
       this.screenStream = display;
       this.screenPreviewStream.set(display);
@@ -407,7 +455,8 @@ export class CallService implements OnDestroy {
         .getTransceivers()
         .find((t) => t.sender.track?.kind === 'video' || t.receiver.track?.kind === 'video');
       if (videoTransceiver) {
-        const needsRenegotiation = videoTransceiver.direction === 'recvonly';
+        const needsRenegotiation =
+          videoTransceiver.direction === 'recvonly' || videoTransceiver.direction === 'inactive';
         if (needsRenegotiation) {
           videoTransceiver.direction = 'sendrecv';
         }
@@ -419,7 +468,24 @@ export class CallService implements OnDestroy {
           await this.emitEncryptedOrPlainCallSignal('call:offer', activeCallId, { sdp: offer });
         }
       } else {
-        this.pc.addTrack(screenTrack, display);
+        const addedTransceiver = this.pc.addTransceiver(screenTrack, {
+          direction: 'sendrecv',
+          streams: [display],
+        });
+        if (supportsEncodedFrameE2ee() && this.e2ee.unlocked()) {
+          attachSenderFrameEncryption(
+            addedTransceiver.sender,
+            this.frameCipherBox,
+            this.sendDirTag,
+            'video'
+          );
+        }
+        if (this.callId()) {
+          const activeCallId = this.callId()!;
+          const offer = await this.pc.createOffer();
+          await this.pc.setLocalDescription(offer);
+          await this.emitEncryptedOrPlainCallSignal('call:offer', activeCallId, { sdp: offer });
+        }
       }
 
       this.screenSharing.set(true);
@@ -429,8 +495,15 @@ export class CallService implements OnDestroy {
       screenTrack.onended = () => {
         void this.stopScreenShare();
       };
-    } catch {
-      // User cancelled screen share prompt
+    } catch (err: unknown) {
+      const name = (err as { name?: string })?.name || '';
+      if (name === 'NotSupportedError' || name === 'NotReadableError' || name === 'TypeError') {
+        this.mediaNotice.set(
+          'This mobile browser denied screen capture access. Try Chrome on Android 14+ or use Switch Camera.'
+        );
+      } else if (name === 'NotAllowedError') {
+        this.mediaNotice.set('Screen sharing permission was cancelled or denied.');
+      }
     }
   }
 
@@ -519,6 +592,9 @@ export class CallService implements OnDestroy {
     }
 
     if (event === 'call:sync-close') {
+      if (data['byClientInstanceId'] && data['byClientInstanceId'] === this.chat.clientInstanceId) {
+        return;
+      }
       if (this.phase() === 'incoming' && this.callId() === String(data['callId'] || '')) {
         this.cleanupCallState();
       }
@@ -534,10 +610,19 @@ export class CallService implements OnDestroy {
         this.ringTimeout = null;
       }
       this.phase.set('connecting');
+      const canFrameE2ee = supportsEncodedFrameE2ee() && this.e2ee.unlocked();
+      this.frameCipherBox = { mode: canFrameE2ee ? 'pending' : 'bypass', frameKey: null };
+      if (!this.localCallEpk && this.e2ee.supported()) {
+        this.localCallEpk = await generateCallEphemeralKeyPair();
+      }
       const pc = this.createPeerConnection(activeId, true);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      await this.emitEncryptedOrPlainCallSignal('call:offer', activeId, { sdp: offer });
+      await this.emitEncryptedOrPlainCallSignal('call:offer', activeId, {
+        sdp: offer,
+        callEpk: this.localCallEpk?.pubJwk || null,
+        supportsFrameE2ee: canFrameE2ee,
+      });
       this.syncMediaState();
       return;
     }
@@ -545,20 +630,54 @@ export class CallService implements OnDestroy {
     if (event === 'call:offer') {
       const activeId = this.callId();
       if (!activeId || activeId !== String(data['callId'] || '')) return;
-      const unwrapped = await this.unwrapCallSignalPayload<{ sdp?: RTCSessionDescriptionInit }>(
-        data,
-        activeId
-      );
+      const unwrapped = await this.unwrapCallSignalPayload<{
+        sdp?: RTCSessionDescriptionInit;
+        callEpk?: JsonWebKey | null;
+        supportsFrameE2ee?: boolean;
+      }>(data, activeId);
       if (!unwrapped?.sdp) {
+        this.pushDiag('Rejected unverified or tampered call offer.');
         this.showError('Rejected unverified call signal.');
         return;
       }
+
+      if (!this.localCallEpk && this.e2ee.supported()) {
+        this.localCallEpk = await generateCallEphemeralKeyPair();
+      }
+      const canFrameE2ee =
+        Boolean(unwrapped.supportsFrameE2ee) && supportsEncodedFrameE2ee() && this.e2ee.unlocked();
+      let derivedFrameKey: CryptoKey | null = null;
+      if (unwrapped.callEpk && this.localCallEpk) {
+        const sessionKeys = await deriveCallSessionKeys(
+          this.localCallEpk.privJwk,
+          unwrapped.callEpk,
+          activeId
+        );
+        derivedFrameKey = sessionKeys.frameKey;
+        this.callSecurityCode.set(sessionKeys.sasCode);
+        this.isCallEncrypted.set(true);
+      }
+      const frameActive = Boolean(canFrameE2ee && derivedFrameKey);
+      this.frameCipherBox = frameActive
+        ? { mode: 'encrypted', frameKey: derivedFrameKey }
+        : { mode: 'bypass', frameKey: null };
+      this.isFrameE2eeActive.set(frameActive);
+      this.pushDiag(
+        frameActive
+          ? 'Media protection: AES-256-GCM Frame E2EE + DTLS-SRTP active.'
+          : 'Media protection: DTLS-SRTP + E2EE signaling active.'
+      );
+
       const pc = this.pc ?? this.createPeerConnection(activeId, false);
       await pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
       const answer = await pc.createAnswer();
       await pc.setLocalDescription(answer);
-      await this.emitEncryptedOrPlainCallSignal('call:answer', activeId, { sdp: answer });
+      await this.emitEncryptedOrPlainCallSignal('call:answer', activeId, {
+        sdp: answer,
+        callEpk: this.localCallEpk?.pubJwk || null,
+        supportsFrameE2ee: supportsEncodedFrameE2ee() && this.e2ee.unlocked(),
+      });
       this.markCallActive();
       return;
     }
@@ -566,14 +685,43 @@ export class CallService implements OnDestroy {
     if (event === 'call:answer') {
       const activeId = this.callId();
       if (!activeId || activeId !== String(data['callId'] || '') || !this.pc) return;
-      const unwrapped = await this.unwrapCallSignalPayload<{ sdp?: RTCSessionDescriptionInit }>(
-        data,
-        activeId
-      );
+      const unwrapped = await this.unwrapCallSignalPayload<{
+        sdp?: RTCSessionDescriptionInit;
+        callEpk?: JsonWebKey | null;
+        supportsFrameE2ee?: boolean;
+      }>(data, activeId);
       if (!unwrapped?.sdp) {
+        this.pushDiag('Rejected unverified or tampered call answer.');
         this.showError('Rejected unverified call answer.');
         return;
       }
+
+      if (unwrapped.callEpk && this.localCallEpk) {
+        const sessionKeys = await deriveCallSessionKeys(
+          this.localCallEpk.privJwk,
+          unwrapped.callEpk,
+          activeId
+        );
+        this.callSecurityCode.set(sessionKeys.sasCode);
+        this.isCallEncrypted.set(true);
+        const frameActive =
+          Boolean(unwrapped.supportsFrameE2ee) && supportsEncodedFrameE2ee() && this.e2ee.unlocked();
+        if (frameActive) {
+          this.frameCipherBox.frameKey = sessionKeys.frameKey;
+          this.frameCipherBox.mode = 'encrypted';
+          this.isFrameE2eeActive.set(true);
+          this.pushDiag('Media protection: AES-256-GCM Frame E2EE + DTLS-SRTP active.');
+        } else {
+          this.frameCipherBox.frameKey = null;
+          this.frameCipherBox.mode = 'bypass';
+          this.isFrameE2eeActive.set(false);
+          this.pushDiag('Media protection: DTLS-SRTP + E2EE signaling active.');
+        }
+      } else {
+        this.frameCipherBox.mode = 'bypass';
+        this.isFrameE2eeActive.set(false);
+      }
+
       await this.pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
       this.markCallActive();
@@ -621,14 +769,37 @@ export class CallService implements OnDestroy {
       this.pc.close();
     }
 
-    const pc = new RTCPeerConnection(RTC_CONFIG);
+    const useRelayOnly = this.protectCallIp() && this.hasTurnRelay();
+    const useInsertable = supportsEncodedFrameE2ee() && this.e2ee.unlocked();
+    const config: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
+      iceServers: this.activeIceServers,
+    };
+    if (useRelayOnly) {
+      config.iceTransportPolicy = 'relay';
+    }
+    if (useInsertable) {
+      config.encodedInsertableStreams = true;
+    }
+
+    const pc = new RTCPeerConnection(config);
     const remote = new MediaStream();
     this.remoteStream.set(remote);
+    const sendDirTag = isOfferer ? 1 : 2;
+    this.sendDirTag = sendDirTag;
+    const recvDirTag = isOfferer ? 2 : 1;
 
     const local = this.localStream();
     if (local) {
       for (const track of local.getTracks()) {
-        pc.addTrack(track, local);
+        const sender = pc.addTrack(track, local);
+        if (useInsertable) {
+          attachSenderFrameEncryption(
+            sender,
+            this.frameCipherBox,
+            sendDirTag,
+            track.kind === 'audio' ? 'audio' : 'video'
+          );
+        }
       }
     }
 
@@ -636,14 +807,29 @@ export class CallService implements OnDestroy {
       const hasAudio = Boolean(local?.getAudioTracks().length);
       const hasVideo = Boolean(local?.getVideoTracks().length);
       if (!hasAudio) {
-        pc.addTransceiver('audio', { direction: 'recvonly' });
+        const tr = pc.addTransceiver('audio', { direction: 'recvonly' });
+        if (useInsertable) {
+          attachSenderFrameEncryption(tr.sender, this.frameCipherBox, sendDirTag, 'audio');
+        }
       }
       if (this.callType() === 'video' && !hasVideo) {
-        pc.addTransceiver('video', { direction: 'recvonly' });
+        const tr = pc.addTransceiver('video', { direction: 'recvonly' });
+        if (useInsertable) {
+          attachSenderFrameEncryption(tr.sender, this.frameCipherBox, sendDirTag, 'video');
+        }
       }
     }
 
     pc.ontrack = (ev) => {
+      if (useInsertable && ev.receiver && !this.wrappedReceivers.has(ev.receiver)) {
+        this.wrappedReceivers.add(ev.receiver);
+        attachReceiverFrameDecryption(
+          ev.receiver,
+          this.frameCipherBox,
+          recvDirTag,
+          ev.track?.kind === 'audio' ? 'audio' : 'video'
+        );
+      }
       const localIds = new Set(
         [
           ...(this.localStream()?.getTracks() ?? []),
@@ -668,11 +854,17 @@ export class CallService implements OnDestroy {
       }
     };
 
+    pc.oniceconnectionstatechange = () => {
+      this.pushDiag(`ICE state: ${pc.iceConnectionState}`);
+    };
+
     pc.onconnectionstatechange = () => {
+      this.pushDiag(`Peer connection: ${pc.connectionState}`);
       if (pc.connectionState === 'connected') {
         this.markCallActive();
+        void this.inspectSelectedCandidatePair(pc);
       } else if (pc.connectionState === 'failed') {
-        this.showError('WebRTC media connection failed.');
+        this.showError('WebRTC media connection failed. Check firewall or TURN settings.');
         this.endCall('ended');
       }
     };
@@ -760,7 +952,9 @@ export class CallService implements OnDestroy {
       }
       if (errName === 'NotAllowedError' || errName === 'SecurityError') {
         this.mediaNotice.set(
-          'Browser blocked camera/mic — allow site permissions and install the Local CA cert so HTTPS shows Secure.'
+          this.isLocalLanOrigin
+            ? 'Browser blocked camera/mic — allow site permissions and install the Local CA cert so HTTPS shows Secure.'
+            : 'Browser blocked camera/mic — allow Camera & Microphone permissions in browser site settings.'
         );
       } else if (errName === 'NotFoundError' || errName === 'DevicesNotFoundError') {
         this.mediaNotice.set(
@@ -916,6 +1110,92 @@ export class CallService implements OnDestroy {
     this.mediaNotice.set(null);
     this.callSecurityCode.set(null);
     this.isCallEncrypted.set(false);
+    this.isFrameE2eeActive.set(false);
+    this.localCallEpk = null;
+    this.frameCipherBox = { mode: 'bypass', frameKey: null };
+    this.wrappedReceivers = new WeakSet<RTCRtpReceiver>();
+  }
+
+  setProtectCallIp(enabled: boolean): void {
+    this.protectCallIp.set(enabled);
+    try {
+      localStorage.setItem(PROTECT_CALL_IP_KEY, enabled ? '1' : '0');
+    } catch {
+      // Ignore storage error
+    }
+  }
+
+  private loadProtectCallIp(): boolean {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(PROTECT_CALL_IP_KEY) === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private pushDiag(entry: string): void {
+    const stamp = new Date().toLocaleTimeString('en-US', { hour12: false });
+    this.callDiagnostics.update((list) => [...list.slice(-14), `[${stamp}] ${entry}`]);
+  }
+
+  private async prepareCallCryptoAndIce(): Promise<void> {
+    if (this.e2ee.supported() && !this.localCallEpk) {
+      try {
+        this.localCallEpk = await generateCallEphemeralKeyPair();
+      } catch {
+        this.localCallEpk = null;
+      }
+    }
+    const token = this.chat.sessionToken();
+    if (!token) {
+      this.activeIceServers = RTC_CONFIG.iceServers || [];
+      this.hasTurnRelay.set(false);
+      return;
+    }
+    try {
+      const res = await firstValueFrom(
+        this.http.get<{ ok: boolean; iceServers?: RTCIceServer[]; hasTurnRelay?: boolean }>(
+          `${environment.backendUrl}/api/call/ice-config`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        )
+      );
+      if (res?.ok && Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+        this.activeIceServers = res.iceServers;
+        this.hasTurnRelay.set(Boolean(res.hasTurnRelay));
+        this.pushDiag(
+          res.hasTurnRelay
+            ? this.protectCallIp()
+              ? 'ICE config: TURN relay enforced (caller IP hidden).'
+              : 'ICE config: STUN + TURN relay available.'
+            : 'ICE config: Public STUN only (configure TURN env on backend to hide peer IP).'
+        );
+      }
+    } catch {
+      this.activeIceServers = RTC_CONFIG.iceServers || [];
+      this.hasTurnRelay.set(false);
+    }
+  }
+
+  private async inspectSelectedCandidatePair(pc: RTCPeerConnection): Promise<void> {
+    if (typeof pc.getStats !== 'function') return;
+    try {
+      const stats = await pc.getStats();
+      let selectedLocalId: string | null = null;
+      stats.forEach((report) => {
+        const rec = report as { type?: string; state?: string; selected?: boolean; localCandidateId?: string };
+        if (rec.type === 'candidate-pair' && (rec.selected || rec.state === 'succeeded')) {
+          selectedLocalId = rec.localCandidateId || null;
+        }
+      });
+      if (selectedLocalId) {
+        const localCand = stats.get(selectedLocalId) as { candidateType?: string } | undefined;
+        if (localCand?.candidateType) {
+          this.pushDiag(`Active route candidate type: ${localCand.candidateType}`);
+        }
+      }
+    } catch {
+      // Non-fatal stats diagnostic
+    }
   }
 
   private resolvePeerPublicKey(): E2eePublicKeyBundle | null {

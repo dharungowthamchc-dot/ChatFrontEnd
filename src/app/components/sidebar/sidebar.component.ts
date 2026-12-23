@@ -3,7 +3,7 @@ import { FormsModule } from '@angular/forms';
 import { ChatService, buildConversationId } from '../../services/chat.service';
 import { PushService } from '../../services/push.service';
 import { ContactSummary } from '../../models/chat.models';
-import { formatAudioDuration, formatShortTime, getInitials } from '../../utils/formatters';
+import { formatAttachmentLabel, formatShortTime, getInitials } from '../../utils/formatters';
 
 @Component({
   selector: 'app-sidebar',
@@ -33,13 +33,7 @@ export class SidebarComponent {
     if (!last) return contact.about;
     if (last.deletedForEveryone) return 'This message was deleted';
     if (last.attachment && !last.text) {
-      if (last.type === 'audio' || last.attachment.kind === 'audio') {
-        const dur = last.attachment.durationSeconds
-          ? ` (${formatAudioDuration(last.attachment.durationSeconds)})`
-          : '';
-        return `🎤 Voice message${dur}`;
-      }
-      return '📷 Photo';
+      return formatAttachmentLabel(last.attachment, last.type);
     }
     const prefix = last.isBotReply ? 'J.A.R.V.I.S.: ' : '';
     return prefix + last.text;

@@ -1,6 +1,7 @@
 import { Component, EventEmitter, Output, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ChatService } from '../../services/chat.service';
+import { CallService } from '../../services/call.service';
 import { PushService } from '../../services/push.service';
 import { getInitials } from '../../utils/formatters';
 
@@ -13,6 +14,7 @@ import { getInitials } from '../../utils/formatters';
 })
 export class ProfileModalComponent {
   readonly chat = inject(ChatService);
+  readonly call = inject(CallService);
   readonly push = inject(PushService);
   @Output() closeModal = new EventEmitter<void>();
 

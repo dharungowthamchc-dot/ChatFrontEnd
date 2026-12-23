@@ -10,6 +10,7 @@ import {
 } from '../utils/webauthn';
 import type { E2eeEncryptedBackup, E2eePublicKeyBundle } from '../utils/e2ee-crypto';
 import { E2eeService } from './e2ee.service';
+import { formatAttachmentLabel } from '../utils/formatters';
 import {
   AuthResponse,
   ChatMessage,
@@ -35,9 +36,29 @@ export function buildConversationId(userA: string, userB: string): string {
   providedIn: 'root',
 })
 export class ChatService {
+  private static readonly SOCKET_POOL_SIZE = 2;
+  private static readonly FAILOVER_RECREATE_DELAY_MS = 900;
+  private static readonly DEDUP_MAX_SIZE = 600;
+  private static readonly TRANSPORTS_BY_SLOT: ReadonlyArray<Array<'websocket' | 'polling'>> = [
+    ['websocket', 'polling'],
+    ['polling', 'websocket'],
+  ];
+
   private readonly http = inject(HttpClient);
   readonly e2ee = inject(E2eeService);
-  private socket: Socket | null = null;
+  readonly clientInstanceId = this.generateClientInstanceId();
+  private socketFactory: (url: string, opts?: Parameters<typeof io>[1]) => Socket = (url, opts) =>
+    io(url, opts);
+  private readonly socketSlots: Array<Socket | null> = [null, null];
+  private readonly slotTimers: Array<ReturnType<typeof setTimeout> | null> = [null, null];
+  private intentionallyDisconnected = false;
+  private readonly seenMessageIds = new Set<string>();
+  private readonly seenStatusBulkKeys = new Set<string>();
+  private readonly seenMessageUpdateKeys = new Set<string>();
+  private readonly seenCallSignalKeys = new Set<string>();
+  private readonly recentTimedEventKeys = new Map<string, number>();
+  private readonly lastClearedAtByConv = new Map<string, number>();
+
   private typingTimeout: ReturnType<typeof setTimeout> | null = null;
   private isTypingSent = false;
   private audioCtx: AudioContext | null = null;
@@ -57,6 +78,7 @@ export class ChatService {
   readonly messages = signal<ChatMessage[]>([]);
   readonly typingByConversation = signal<Record<string, string>>({});
   readonly connectionState = signal<'disconnected' | 'connecting' | 'connected'>('disconnected');
+  readonly activeSocketCount = signal<number>(0);
   readonly replyingTo = signal<ChatMessage | null>(null);
   readonly searchQuery = signal<string>('');
   readonly contactFilter = signal<'all' | 'unread' | 'online'>('all');
@@ -143,8 +165,12 @@ export class ChatService {
   private setupVisibilityTracking(): void {
     if (typeof document === 'undefined') return;
     document.addEventListener('visibilitychange', () => {
-      if (this.socket?.connected && this.currentUser()) {
-        this.socket.emit('user:visibility', { visible: !document.hidden });
+      if (!this.currentUser()) return;
+      const visible = !document.hidden;
+      for (const socket of this.socketSlots) {
+        if (socket?.connected) {
+          socket.emit('user:visibility', { visible });
+        }
       }
     });
   }
@@ -237,34 +263,222 @@ export class ChatService {
     }
   }
 
-  private ensureSocket(): Socket {
-    if (this.socket) return this.socket;
+  private generateClientInstanceId(): string {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+    return `tab-${Math.random().toString(36).slice(2, 10)}-${Date.now()}`;
+  }
 
-    this.connectionState.set('connecting');
-    const socket = io(environment.backendUrl, {
-      transports: ['websocket', 'polling'],
+  private ensureSocket(): Socket {
+    return this.ensureSocketSlot(0);
+  }
+
+  private ensureParallelSockets(): void {
+    for (let slotIndex = 0; slotIndex < ChatService.SOCKET_POOL_SIZE; slotIndex += 1) {
+      this.ensureSocketSlot(slotIndex);
+    }
+  }
+
+  private ensureSocketSlot(slotIndex: number): Socket {
+    const existing = this.socketSlots[slotIndex];
+    if (existing) return existing;
+    return this.createSocketSlot(slotIndex);
+  }
+
+  private getActiveSocket(): Socket | null {
+    return this.socketSlots.find((s) => Boolean(s?.connected)) ?? null;
+  }
+
+  private refreshConnectionStatus(): void {
+    const connectedCount = this.socketSlots.filter((s) => Boolean(s?.connected)).length;
+    this.activeSocketCount.set(connectedCount);
+    if (connectedCount > 0) {
+      this.connectionState.set('connected');
+      return;
+    }
+    const hasSlot = this.socketSlots.some((s) => s !== null);
+    this.connectionState.set(hasSlot && !this.intentionallyDisconnected ? 'connecting' : 'disconnected');
+  }
+
+  private clearSlotTimer(slotIndex: number): void {
+    const timer = this.slotTimers[slotIndex];
+    if (timer) {
+      clearTimeout(timer);
+      this.slotTimers[slotIndex] = null;
+    }
+  }
+
+  private scheduleSlotFailover(slotIndex: number): void {
+    this.clearSlotTimer(slotIndex);
+    if (this.intentionallyDisconnected || !this.currentUser() || !this.sessionToken()) {
+      return;
+    }
+    this.slotTimers[slotIndex] = setTimeout(() => {
+      this.slotTimers[slotIndex] = null;
+      if (this.intentionallyDisconnected || !this.currentUser() || !this.sessionToken()) {
+        return;
+      }
+      const existing = this.socketSlots[slotIndex];
+      if (existing?.connected) return;
+      if (existing) {
+        existing.removeAllListeners();
+        existing.disconnect();
+        this.socketSlots[slotIndex] = null;
+      }
+      this.createSocketSlot(slotIndex);
+    }, ChatService.FAILOVER_RECREATE_DELAY_MS);
+  }
+
+  private teardownAllSockets(): void {
+    for (let i = 0; i < ChatService.SOCKET_POOL_SIZE; i += 1) {
+      this.clearSlotTimer(i);
+      const socket = this.socketSlots[i];
+      if (socket) {
+        socket.removeAllListeners();
+        socket.disconnect();
+        this.socketSlots[i] = null;
+      }
+    }
+    this.seenMessageIds.clear();
+    this.seenStatusBulkKeys.clear();
+    this.seenMessageUpdateKeys.clear();
+    this.seenCallSignalKeys.clear();
+    this.recentTimedEventKeys.clear();
+    this.lastClearedAtByConv.clear();
+    this.activeSocketCount.set(0);
+    this.connectionState.set('disconnected');
+  }
+
+  private recordDedupKey(set: Set<string>, key: string): boolean {
+    if (set.has(key)) return false;
+    set.add(key);
+    if (set.size > ChatService.DEDUP_MAX_SIZE) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    return true;
+  }
+
+  private isDuplicateTimedKey(key: string, ttlMs: number): boolean {
+    const now = Date.now();
+    const prev = this.recentTimedEventKeys.get(key);
+    if (prev !== undefined && now - prev < ttlMs) {
+      return true;
+    }
+    this.recentTimedEventKeys.set(key, now);
+    if (this.recentTimedEventKeys.size > ChatService.DEDUP_MAX_SIZE) {
+      for (const [k, ts] of this.recentTimedEventKeys) {
+        if (now - ts >= ttlMs || this.recentTimedEventKeys.size > ChatService.DEDUP_MAX_SIZE) {
+          this.recentTimedEventKeys.delete(k);
+        } else {
+          break;
+        }
+      }
+    }
+    return false;
+  }
+
+  private buildCallSignalDedupKey(
+    eventName: string,
+    payload: unknown
+  ): { key: string; ttlMs?: number } | null {
+    const p = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
+    const callId = String(p['callId'] || '');
+    if (!callId) return null;
+
+    if (eventName === 'call:media-state') {
+      const key = `${eventName}|${callId}|${String(p['fromUserId'] || '')}|a:${p['audioEnabled']}|v:${p['videoEnabled']}|e:${p['frameE2eeEnabled'] ?? ''}`;
+      return { key, ttlMs: 2000 };
+    }
+    if (eventName === 'call:offer' || eventName === 'call:answer') {
+      const desc = p['sdp'] as { type?: string; sdp?: string } | undefined;
+      return {
+        key: `${eventName}|${callId}|${desc?.type || ''}|${(desc?.sdp || '').slice(0, 64)}|${(desc?.sdp || '').length}`,
+      };
+    }
+    if (eventName === 'call:ice-candidate') {
+      const cand = p['candidate'] as
+        | { candidate?: string; sdpMid?: string; sdpMLineIndex?: number }
+        | undefined;
+      return {
+        key: `${eventName}|${callId}|${cand?.sdpMid ?? ''}|${cand?.sdpMLineIndex ?? ''}|${cand?.candidate ?? ''}`,
+      };
+    }
+    return { key: `${eventName}|${callId}|${String(p['reason'] || '')}` };
+  }
+
+  private reauthenticateSlot(
+    socket: Socket,
+    username: string,
+    sessionToken: string,
+    standby: boolean
+  ): void {
+    const visible = typeof document !== 'undefined' ? !document.hidden : true;
+    socket.emit(
+      'auth:login',
+      {
+        username,
+        sessionToken,
+        visible,
+        clientInstanceId: this.clientInstanceId,
+        standby,
+      },
+      async (res: AuthResponse) => {
+        if (!res?.ok || !res.user) return;
+        this.currentUser.set(res.user);
+        if (!standby && res.contacts) {
+          for (const c of res.contacts) {
+            this.userDirectoryById.set(c.id, c);
+          }
+          this.contacts.set(this.sortContacts(res.contacts));
+          this.contactsHasMore.set(Boolean(res.contactsHasMore));
+          this.contactsTotal.set(Number(res.contactsTotal ?? res.contacts.length));
+          await this.redecryptContacts();
+          const active = this.activePeerId();
+          if (active) {
+            void this.loadConversation(active);
+          }
+        }
+      }
+    );
+  }
+
+  private createSocketSlot(slotIndex: number): Socket {
+    const transports = ChatService.TRANSPORTS_BY_SLOT[slotIndex] ?? ['websocket', 'polling'];
+    const socket = this.socketFactory(environment.backendUrl, {
+      transports,
       autoConnect: true,
       reconnection: true,
+      forceNew: true,
     });
+    this.socketSlots[slotIndex] = socket;
+    this.refreshConnectionStatus();
 
     socket.on('connect', () => {
-      this.connectionState.set('connected');
+      if (this.socketSlots[slotIndex] !== socket) return;
+      this.clearSlotTimer(slotIndex);
+      this.refreshConnectionStatus();
       const existing = this.currentUser();
       const token = this.sessionToken();
       if (existing && token) {
-        void this.authenticateSocket({
-          username: existing.username,
-          sessionToken: token,
-        });
+        const hasOtherConnected = this.socketSlots.some(
+          (s, idx) => idx !== slotIndex && Boolean(s?.connected)
+        );
+        this.reauthenticateSlot(socket, existing.username, token, hasOtherConnected);
       }
     });
 
     socket.on('disconnect', () => {
-      this.connectionState.set('disconnected');
+      if (this.socketSlots[slotIndex] !== socket) return;
+      this.refreshConnectionStatus();
+      this.scheduleSlotFailover(slotIndex);
     });
 
     socket.on('connect_error', () => {
-      this.connectionState.set('disconnected');
+      if (this.socketSlots[slotIndex] !== socket) return;
+      this.refreshConnectionStatus();
+      this.scheduleSlotFailover(slotIndex);
     });
 
     socket.on('users:updated', (allUsers: UserProfile[]) => {
@@ -272,21 +486,37 @@ export class ChatService {
     });
 
     socket.on('message:new', (message: ChatMessage) => {
-      this.handleIncomingMessage(message);
+      if (message?.id && !this.recordDedupKey(this.seenMessageIds, message.id)) {
+        return;
+      }
+      void this.handleIncomingMessage(message);
     });
 
     socket.on(
       'messages:status-bulk',
       (payload: { conversationId: string; messageIds: string[]; status: 'delivered' | 'read'; readBy?: string }) => {
+        const key = `${payload.conversationId}|${payload.status}|${payload.readBy || ''}|${payload.messageIds.join(',')}`;
+        if (!this.recordDedupKey(this.seenStatusBulkKeys, key)) return;
         this.handleStatusBulk(payload);
       }
     );
 
     socket.on('message:updated', (updated: ChatMessage) => {
-      this.handleMessageUpdated(updated);
+      if (updated?.id) {
+        const rxKey = (updated.reactions || [])
+          .map((r) => `${r.userId}:${r.emoji}`)
+          .join(',');
+        const updateKey = `${updated.id}|${updated.deletedForEveryone ? 1 : 0}|${rxKey}|${updated.text || ''}|${updated.encrypted?.ciphertext?.slice(0, 16) || ''}`;
+        if (!this.recordDedupKey(this.seenMessageUpdateKeys, updateKey)) return;
+      }
+      void this.handleMessageUpdated(updated);
     });
 
     socket.on('chat:cleared', (payload: { conversationId: string }) => {
+      const now = Date.now();
+      const prev = this.lastClearedAtByConv.get(payload.conversationId) || 0;
+      if (now - prev < 1000) return;
+      this.lastClearedAtByConv.set(payload.conversationId, now);
       this.handleChatCleared(payload.conversationId);
     });
 
@@ -309,11 +539,18 @@ export class ChatService {
     ];
     for (const eventName of callEvents) {
       socket.on(eventName, (payload: unknown) => {
+        const dedup = this.buildCallSignalDedupKey(eventName, payload);
+        if (dedup) {
+          if (dedup.ttlMs !== undefined) {
+            if (this.isDuplicateTimedKey(dedup.key, dedup.ttlMs)) return;
+          } else if (!this.recordDedupKey(this.seenCallSignalKeys, dedup.key)) {
+            return;
+          }
+        }
         this.callSignal$.next({ event: eventName, payload });
       });
     }
 
-    this.socket = socket;
     return socket;
   }
 
@@ -322,31 +559,39 @@ export class ChatService {
     payload: unknown,
     ack?: (res: TRes) => void
   ): boolean {
-    if (!this.socket?.connected) return false;
+    const socket = this.getActiveSocket();
+    if (!socket) return false;
     if (ack) {
-      this.socket.emit(event, payload, ack);
+      socket.emit(event, payload, ack);
     } else {
-      this.socket.emit(event, payload);
+      socket.emit(event, payload);
     }
     return true;
   }
 
   async login(payload: LoginPayload): Promise<AuthResponse> {
     this.authError.set(null);
-    const socket = this.ensureSocket();
+    this.intentionallyDisconnected = false;
+    const socket = this.getActiveSocket() ?? this.ensureSocket();
 
     if (!socket.connected) {
-      socket.connect();
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
         const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
           cleanup();
           reject(new Error('Could not connect to chat server at ' + environment.backendUrl));
         }, 20000);
         const onConnect = () => {
+          if (settled) return;
+          settled = true;
           cleanup();
           resolve();
         };
         const onError = () => {
+          if (settled) return;
+          settled = true;
           cleanup();
           reject(new Error('Cannot reach Node.js Socket server at ' + environment.backendUrl));
         };
@@ -357,6 +602,10 @@ export class ChatService {
         };
         socket.on('connect', onConnect);
         socket.on('connect_error', onError);
+        socket.connect();
+        if (socket.connected) {
+          onConnect();
+        }
       }).catch((err: Error) => {
         this.authError.set(err.message);
       });
@@ -394,35 +643,40 @@ export class ChatService {
       this.loginPassphrase = payload.password;
     }
     return new Promise((resolve) => {
-      const socket = this.ensureSocket();
+      const socket = this.getActiveSocket() ?? this.ensureSocket();
       const visible = typeof document !== 'undefined' ? !document.hidden : true;
-      socket.emit('auth:login', { ...payload, visible }, async (res: AuthResponse) => {
-        if (res?.ok && res.user) {
-          this.currentUser.set(res.user);
-          if (res.sessionToken) {
-            this.sessionToken.set(res.sessionToken);
-          }
-          if (res.contacts) {
-            for (const c of res.contacts) {
-              this.userDirectoryById.set(c.id, c);
+      socket.emit(
+        'auth:login',
+        { ...payload, visible, clientInstanceId: this.clientInstanceId, standby: false },
+        async (res: AuthResponse) => {
+          if (res?.ok && res.user) {
+            this.currentUser.set(res.user);
+            if (res.sessionToken) {
+              this.sessionToken.set(res.sessionToken);
             }
-            this.contacts.set(this.sortContacts(res.contacts));
-            this.contactsHasMore.set(Boolean(res.contactsHasMore));
-            this.contactsTotal.set(Number(res.contactsTotal ?? res.contacts.length));
+            if (res.contacts) {
+              for (const c of res.contacts) {
+                this.userDirectoryById.set(c.id, c);
+              }
+              this.contacts.set(this.sortContacts(res.contacts));
+              this.contactsHasMore.set(Boolean(res.contactsHasMore));
+              this.contactsTotal.set(Number(res.contactsTotal ?? res.contacts.length));
+            }
+            await this.initializeE2eeAfterAuth(
+              res.user,
+              payload.password || this.loginPassphrase || undefined,
+              res.e2eeKeyBackup ?? null
+            );
+            await this.redecryptContacts();
+            const active = this.activePeerId();
+            if (active) {
+              void this.loadConversation(active);
+            }
+            this.ensureParallelSockets();
           }
-          await this.initializeE2eeAfterAuth(
-            res.user,
-            payload.password || this.loginPassphrase || undefined,
-            res.e2eeKeyBackup ?? null
-          );
-          await this.redecryptContacts();
-          const active = this.activePeerId();
-          if (active) {
-            void this.loadConversation(active);
-          }
+          resolve(res || { ok: false, error: 'No response from server' });
         }
-        resolve(res || { ok: false, error: 'No response from server' });
-      });
+      );
     });
   }
 
@@ -433,11 +687,8 @@ export class ChatService {
     this.sessionToken.set(null);
     this.loginPassphrase = null;
     this.e2ee.resetSession();
-    if (this.socket) {
-      this.socket.disconnect();
-      this.socket = null;
-    }
-    this.connectionState.set('disconnected');
+    this.intentionallyDisconnected = true;
+    this.teardownAllSockets();
     this.currentUser.set(null);
     this.contacts.set([]);
     this.contactsHasMore.set(false);
@@ -471,6 +722,11 @@ export class ChatService {
     this.markConversationAsRead(peerId);
   }
 
+  private authHeaders(): Record<string, string> {
+    const token = this.sessionToken();
+    return token ? { Authorization: `Bearer ${token}` } : {};
+  }
+
   private async loadConversation(peerId: string): Promise<void> {
     const me = this.currentUser();
     if (!me) return;
@@ -485,11 +741,15 @@ export class ChatService {
           hasMore?: boolean;
           oldestId?: string | null;
         }>(
-          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}`
+          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}`,
+          { headers: this.authHeaders() }
         )
       );
       const rawMessages = data.messages || [];
-      const decrypted = await Promise.all(rawMessages.map((m) => this.decryptMessageIfNeeded(m)));
+      const decrypted: ChatMessage[] = [];
+      for (const m of rawMessages) {
+        decrypted.push(await this.decryptMessageIfNeeded(m));
+      }
       if (this.activePeerId() === peerId) {
         this.messages.set(decrypted);
         this.oldestMessageId = data.oldestId ?? decrypted[0]?.id ?? null;
@@ -521,11 +781,15 @@ export class ChatService {
           hasMore?: boolean;
           oldestId?: string | null;
         }>(
-          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}&beforeId=${encodeURIComponent(beforeId)}`
+          `${environment.backendUrl}/api/messages/${encodeURIComponent(me.id)}/${encodeURIComponent(peerId)}?limit=${MESSAGES_PAGE_SIZE}&beforeId=${encodeURIComponent(beforeId)}`,
+          { headers: this.authHeaders() }
         )
       );
       const rawBatch = data.messages || [];
-      const decrypted = await Promise.all(rawBatch.map((m) => this.decryptMessageIfNeeded(m)));
+      const decrypted: ChatMessage[] = [];
+      for (const m of rawBatch) {
+        decrypted.push(await this.decryptMessageIfNeeded(m));
+      }
       if (this.activePeerId() === peerId && decrypted.length > 0) {
         this.messages.update((existing) => {
           const seen = new Set(existing.map((m) => m.id));
@@ -561,16 +825,19 @@ export class ChatService {
           hasMore?: boolean;
           total?: number;
         }>(
-          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=${offset}&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`
+          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=${offset}&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`,
+          { headers: this.authHeaders() }
         )
       );
-      const batch = await Promise.all(
-        (data.users || []).map(async (c) => {
-          this.userDirectoryById.set(c.id, c);
-          if (!c.lastMessage?.encrypted) return c;
-          return { ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) };
-        })
-      );
+      const batch: ContactSummary[] = [];
+      for (const c of data.users || []) {
+        this.userDirectoryById.set(c.id, c);
+        if (!c.lastMessage?.encrypted) {
+          batch.push(c);
+        } else {
+          batch.push({ ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) });
+        }
+      }
       if (this.currentUser()?.id === me.id) {
         this.contacts.update((existing) => {
           const seen = new Set(existing.map((c) => c.id));
@@ -603,16 +870,19 @@ export class ChatService {
           hasMore?: boolean;
           total?: number;
         }>(
-          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=0&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`
+          `${environment.backendUrl}/api/users?currentUserId=${encodeURIComponent(me.id)}&offset=0&limit=${CONTACTS_PAGE_SIZE}&search=${search}&filter=${filter}`,
+          { headers: this.authHeaders() }
         )
       );
-      const batch = await Promise.all(
-        (data.users || []).map(async (c) => {
-          this.userDirectoryById.set(c.id, c);
-          if (!c.lastMessage?.encrypted) return c;
-          return { ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) };
-        })
-      );
+      const batch: ContactSummary[] = [];
+      for (const c of data.users || []) {
+        this.userDirectoryById.set(c.id, c);
+        if (!c.lastMessage?.encrypted) {
+          batch.push(c);
+        } else {
+          batch.push({ ...c, lastMessage: await this.decryptMessageIfNeeded(c.lastMessage) });
+        }
+      }
       if (this.currentUser()?.id === me.id) {
         this.contacts.set(batch);
         this.contactsHasMore.set(Boolean(data.hasMore));
@@ -630,7 +900,8 @@ export class ChatService {
   async sendMessage(text: string, attachment: MessageAttachment | null = null): Promise<boolean> {
     const me = this.currentUser();
     const peerId = this.activePeerId();
-    if (!me || !peerId || !this.socket?.connected) return false;
+    const initialSocket = this.getActiveSocket();
+    if (!me || !peerId || !initialSocket) return false;
 
     const trimmed = text.trim();
     if (!trimmed && !attachment) return false;
@@ -646,9 +917,7 @@ export class ChatService {
           senderName: replyTarget.senderId === me.id ? me.displayName : replyTarget.senderName,
           text:
             replyTarget.attachment && !replyTarget.text
-              ? replyTarget.type === 'audio' || replyTarget.attachment.kind === 'audio'
-                ? '🎤 Voice message'
-                : '📷 Photo'
+              ? formatAttachmentLabel(replyTarget.attachment, replyTarget.type)
               : replyTarget.text,
         }
       : null;
@@ -656,7 +925,7 @@ export class ChatService {
     const peer = this.activePeer();
     const isExplicitJarvisPrompt = /^@(?:jarvis|bot)\b/i.test(trimmed);
     if (!isExplicitJarvisPrompt && this.e2ee.canEncryptForPeer(peer) && peer?.e2eePublicKey) {
-      const msgType = attachment ? (attachment.kind === 'audio' ? 'audio' : 'image') : 'text';
+      const msgType = attachment ? (attachment.kind || 'file') : 'text';
       const encryptedPayload = await this.e2ee.encryptChatPayload({
         senderId: me.id,
         recipientId: peerId,
@@ -668,8 +937,10 @@ export class ChatService {
         replyTo: builtReply,
       });
 
+      const activeSocket = this.getActiveSocket() ?? initialSocket;
+      if (!activeSocket.connected) return false;
       return new Promise((resolve) => {
-        this.socket!.emit(
+        activeSocket.emit(
           'message:send',
           {
             recipientId: peerId,
@@ -683,8 +954,10 @@ export class ChatService {
       });
     }
 
+    const activeSocket = this.getActiveSocket() ?? initialSocket;
+    if (!activeSocket.connected) return false;
     return new Promise((resolve) => {
-      this.socket!.emit(
+      activeSocket.emit(
         'message:send',
         {
           recipientId: peerId,
@@ -701,11 +974,12 @@ export class ChatService {
 
   notifyTyping(): void {
     const peerId = this.activePeerId();
-    if (!peerId || !this.socket?.connected) return;
+    const socket = this.getActiveSocket();
+    if (!peerId || !socket) return;
 
     if (!this.isTypingSent) {
       this.isTypingSent = true;
-      this.socket.emit('typing:start', { recipientId: peerId });
+      socket.emit('typing:start', { recipientId: peerId });
     }
 
     if (this.typingTimeout) {
@@ -721,36 +995,41 @@ export class ChatService {
       clearTimeout(this.typingTimeout);
       this.typingTimeout = null;
     }
-    if (this.isTypingSent && this.socket?.connected && this.activePeerId()) {
-      this.socket.emit('typing:stop', { recipientId: this.activePeerId() });
+    const socket = this.getActiveSocket();
+    if (this.isTypingSent && socket && this.activePeerId()) {
+      socket.emit('typing:stop', { recipientId: this.activePeerId() });
     }
     this.isTypingSent = false;
   }
 
   markConversationAsRead(peerId: string): void {
     const me = this.currentUser();
-    if (!me || !this.socket?.connected) return;
+    const socket = this.getActiveSocket();
+    if (!me || !socket) return;
 
-    this.socket.emit('messages:read', { peerId });
+    socket.emit('messages:read', { peerId });
     this.contacts.update((list) =>
       list.map((c) => (c.id === peerId ? { ...c, unreadCount: 0 } : c))
     );
   }
 
   reactToMessage(messageId: string, emoji: string): void {
-    if (!this.socket?.connected) return;
-    this.socket.emit('message:react', { messageId, emoji });
+    const socket = this.getActiveSocket();
+    if (!socket) return;
+    socket.emit('message:react', { messageId, emoji });
   }
 
   deleteMessageForEveryone(messageId: string): void {
-    if (!this.socket?.connected) return;
-    this.socket.emit('message:delete', { messageId });
+    const socket = this.getActiveSocket();
+    if (!socket) return;
+    socket.emit('message:delete', { messageId });
   }
 
   clearActiveChat(): void {
     const peerId = this.activePeerId();
-    if (!peerId || !this.socket?.connected) return;
-    this.socket.emit('chat:clear', { peerId });
+    const socket = this.getActiveSocket();
+    if (!peerId || !socket) return;
+    socket.emit('chat:clear', { peerId });
   }
 
   async fetchAvailableUsers(): Promise<UserProfile[]> {
@@ -765,9 +1044,10 @@ export class ChatService {
   }
 
   async createUser(payload: CreateUserPayload): Promise<CreateUserResponse> {
-    if (this.socket?.connected && this.currentUser()) {
+    const socket = this.getActiveSocket();
+    if (socket && this.currentUser()) {
       return new Promise((resolve) => {
-        this.socket!.emit('user:create', payload, (res: CreateUserResponse) => {
+        socket.emit('user:create', payload, (res: CreateUserResponse) => {
           if (res?.ok && res.user) {
             this.ensureContactInList(res.user);
           }
@@ -813,11 +1093,12 @@ export class ChatService {
 
   updateProfile(displayName: string, about: string): Promise<boolean> {
     return new Promise((resolve) => {
-      if (!this.socket?.connected) {
+      const socket = this.getActiveSocket();
+      if (!socket) {
         resolve(false);
         return;
       }
-      this.socket.emit('user:update-profile', { displayName, about }, (res: AuthResponse) => {
+      socket.emit('user:update-profile', { displayName, about }, (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
           resolve(true);
@@ -830,11 +1111,12 @@ export class ChatService {
 
   changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean; error?: string }> {
     return new Promise((resolve) => {
-      if (!this.socket?.connected) {
+      const socket = this.getActiveSocket();
+      if (!socket) {
         resolve({ ok: false, error: 'Not connected to server.' });
         return;
       }
-      this.socket.emit(
+      socket.emit(
         'user:change-password',
         { currentPassword, newPassword },
         async (res: AuthResponse) => {
@@ -904,9 +1186,10 @@ export class ChatService {
     publicKey: E2eePublicKeyBundle,
     encryptedBackup: E2eeEncryptedBackup | null
   ): Promise<void> {
-    if (this.socket?.connected) {
+    const socket = this.getActiveSocket();
+    if (socket) {
       await new Promise<void>((resolve) => {
-        this.socket!.emit(
+        socket.emit(
           'user:set-e2ee-keys',
           { publicKey, encryptedBackup },
           (res: AuthResponse) => {
@@ -975,11 +1258,12 @@ export class ChatService {
 
   setRequireBiometric(enabled: boolean): Promise<{ ok: boolean; error?: string }> {
     return new Promise((resolve) => {
-      if (!this.socket?.connected) {
+      const socket = this.getActiveSocket();
+      if (!socket) {
         resolve({ ok: false, error: 'Not connected to server.' });
         return;
       }
-      this.socket.emit('user:set-biometric-required', { enabled }, (res: AuthResponse) => {
+      socket.emit('user:set-biometric-required', { enabled }, (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
         }
@@ -990,11 +1274,12 @@ export class ChatService {
 
   clearBiometrics(): Promise<boolean> {
     return new Promise((resolve) => {
-      if (!this.socket?.connected) {
+      const socket = this.getActiveSocket();
+      if (!socket) {
         resolve(false);
         return;
       }
-      this.socket.emit('user:clear-biometrics', {}, (res: AuthResponse) => {
+      socket.emit('user:clear-biometrics', {}, (res: AuthResponse) => {
         if (res?.ok && res.user) {
           this.currentUser.set(res.user);
           resolve(true);
