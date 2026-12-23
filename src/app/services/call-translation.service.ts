@@ -38,7 +38,6 @@ export interface CallTranslatePrefPayload {
   prefId?: string;
   enabled: boolean;
   spokenLang: string;
-  targetLang: string;
   mutualSync: boolean;
 }
 
@@ -84,7 +83,7 @@ export function getShortLang(code: string): string {
 }
 
 export function getLanguageLabel(code: string): string {
-  if (!code || code === 'auto') return 'Auto (Partner)';
+  if (!code) return 'Partner Language';
   const short = getShortLang(code);
   const found =
     CALL_LANGUAGES.find((l) => l.code === code) || CALL_LANGUAGES.find((l) => l.short === short);
@@ -102,10 +101,14 @@ export class CallTranslationService implements OnDestroy {
 
   private recognition: SpeechRecInstance | null = null;
   private recognitionRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private audioChunkLoopTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeRecorder: MediaRecorder | null = null;
   private ttsResumeTimer: ReturnType<typeof setTimeout> | null = null;
   private ttsFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private cachedVoices: SpeechSynthesisVoice[] = [];
   private isTtsSpeaking = false;
-  private recognitionFatalError = false;
+  private speechFallbackToAudio = false;
+  private cloudAudioUnavailable = false;
   private userOverrodeInCall = false;
   private lastPhraseKey = '';
   private lastPhraseAt = 0;
@@ -120,9 +123,7 @@ export class CallTranslationService implements OnDestroy {
   readonly panelOpen = signal<boolean>(false);
   readonly enabled = signal<boolean>(false);
   readonly myLang = signal<string>(this.loadSavedLang());
-  readonly selectedTargetLang = signal<string>('auto');
   readonly speakAloud = signal<boolean>(true);
-  readonly mutualSync = signal<boolean>(true);
   readonly listeningActive = signal<boolean>(false);
   readonly translating = signal<boolean>(false);
   readonly interimText = signal<string>('');
@@ -130,17 +131,19 @@ export class CallTranslationService implements OnDestroy {
   readonly peerPref = signal<CallTranslatePrefPayload | null>(null);
   readonly captions = signal<CallCaptionItem[]>([]);
 
-  readonly effectiveTargetLang = computed<string | null>(() => {
-    const manual = this.selectedTargetLang();
-    if (manual && manual !== 'auto') return manual;
-    const peer = this.peerPref();
-    if (peer?.spokenLang) return peer.spokenLang;
-    return null;
+  /** Automatically paired target language from the remote peer's chosen language. */
+  readonly peerLang = computed<string | null>(() => this.peerPref()?.spokenLang ?? null);
+
+  readonly hasLanguagePair = computed<boolean>(() => {
+    const peer = this.peerLang();
+    if (!peer) return false;
+    return getShortLang(peer) !== getShortLang(this.myLang());
   });
 
   readonly recentCaptions = computed<CallCaptionItem[]>(() => this.captions().slice(-3));
 
   constructor() {
+    this.initVoiceList();
     this.sub.add(
       this.chat.callSignal$.subscribe(({ event, payload }) => {
         if (event === 'call:translate-pref' || event === 'call:caption') {
@@ -162,15 +165,16 @@ export class CallTranslationService implements OnDestroy {
         return;
       }
 
-      if (active && !this.wasCallActive && isEnabled) {
+      if (active && !this.wasCallActive) {
+        this.wasCallActive = true;
+        // Share my chosen language immediately on call connect so peer pairing is automatic
         void this.broadcastPref();
       }
-      this.wasCallActive = active;
 
-      if (active && isEnabled && micOn && !this.isTtsSpeaking && !this.recognitionFatalError) {
-        this.ensureRecognitionRunning(lang);
+      if (active && isEnabled && micOn && !this.isTtsSpeaking) {
+        this.startVoiceCapture(lang);
       } else {
-        this.stopRecognitionOnly();
+        this.stopVoiceCapture();
       }
     });
   }
@@ -190,48 +194,28 @@ export class CallTranslationService implements OnDestroy {
 
   async setEnabled(next: boolean): Promise<void> {
     this.userOverrodeInCall = true;
-    this.recognitionFatalError = false;
+    this.speechFallbackToAudio = !this.speechSupported();
+    this.cloudAudioUnavailable = false;
     this.statusHint.set(null);
     this.enabled.set(next);
 
-    if (next && !this.speechSupported()) {
-      this.statusHint.set(
-        'Voice-to-text is unavailable in this browser — you can still receive live translations and type lines below.'
-      );
-    } else if (next && !this.effectiveTargetLang()) {
-      this.statusHint.set('Select "Receiver gets" language or wait for your partner to pick theirs.');
+    if (next) {
+      this.updateSameLanguageHint();
     }
-
     await this.broadcastPref();
   }
 
   async setMyLanguage(code: string): Promise<void> {
     if (!code) return;
     this.userOverrodeInCall = true;
-    this.recognitionFatalError = false;
+    this.speechFallbackToAudio = !this.speechSupported();
     this.myLang.set(code);
     this.saveLang(code);
-    this.stopRecognitionOnly();
-    await this.broadcastPref();
-  }
-
-  async setTargetLanguage(code: string): Promise<void> {
-    this.userOverrodeInCall = true;
-    this.statusHint.set(null);
-    this.selectedTargetLang.set(code || 'auto');
-    await this.broadcastPref();
-  }
-
-  async swapLanguages(): Promise<void> {
-    const target = this.effectiveTargetLang();
-    if (!target || target === this.myLang()) return;
-    const prevMy = this.myLang();
-    this.userOverrodeInCall = true;
-    this.recognitionFatalError = false;
-    this.myLang.set(target);
-    this.selectedTargetLang.set(prevMy);
-    this.saveLang(target);
-    this.stopRecognitionOnly();
+    this.stopVoiceCapture();
+    if (!this.enabled()) {
+      this.enabled.set(true);
+    }
+    this.updateSameLanguageHint();
     await this.broadcastPref();
   }
 
@@ -243,16 +227,24 @@ export class CallTranslationService implements OnDestroy {
     }
   }
 
-  async toggleMutualSync(): Promise<void> {
-    this.userOverrodeInCall = true;
-    this.mutualSync.update((v) => !v);
-    await this.broadcastPref();
+  /** Processes a finalized spoken utterance into translated voice/caption for the receiver. */
+  async processSpokenPhrase(rawText: string): Promise<boolean> {
+    return this.translateAndSendPhrase(rawText);
   }
 
-  async sendManualPhrase(text: string): Promise<boolean> {
-    const clean = String(text || '').trim();
-    if (!clean) return false;
-    return this.translateAndSendPhrase(clean);
+  private updateSameLanguageHint(): void {
+    const peer = this.peerLang();
+    if (!peer) {
+      this.statusHint.set('Waiting for peer language sync — peer can choose their language from 🌐.');
+      return;
+    }
+    if (getShortLang(peer) === getShortLang(this.myLang())) {
+      this.statusHint.set(
+        `${this.call.peer()?.displayName || 'Peer'} is also using ${getLanguageLabel(peer)}. When they choose a different language, speech translates both ways automatically.`
+      );
+      return;
+    }
+    this.statusHint.set(null);
   }
 
   private async broadcastPref(): Promise<void> {
@@ -266,8 +258,7 @@ export class CallTranslationService implements OnDestroy {
         prefId,
         enabled: this.enabled(),
         spokenLang: this.myLang(),
-        targetLang: this.selectedTargetLang(),
-        mutualSync: this.mutualSync(),
+        mutualSync: true,
       },
       { prefId }
     );
@@ -285,35 +276,21 @@ export class CallTranslationService implements OnDestroy {
       );
       if (!pref) return;
       this.peerPref.set(pref);
+      if (this.enabled()) {
+        this.updateSameLanguageHint();
+      }
 
-      if (pref.enabled && pref.mutualSync && !this.userOverrodeInCall) {
-        let shouldBroadcastReply = false;
-        if (!this.enabled()) {
-          if (pref.targetLang && pref.targetLang !== 'auto' && pref.targetLang !== pref.spokenLang) {
-            this.myLang.set(pref.targetLang);
-            this.saveLang(pref.targetLang);
-            this.selectedTargetLang.set(pref.spokenLang);
-            this.enabled.set(true);
-            this.statusHint.set(
-              `Auto-enabled vice versa: ${getLanguageLabel(pref.targetLang)} → ${getLanguageLabel(pref.spokenLang)}`
-            );
-            shouldBroadcastReply = true;
-          } else if (getShortLang(this.myLang()) !== getShortLang(pref.spokenLang)) {
-            this.selectedTargetLang.set(pref.spokenLang);
-            this.enabled.set(true);
-            this.statusHint.set(
-              `Auto-enabled vice versa: ${getLanguageLabel(this.myLang())} → ${getLanguageLabel(pref.spokenLang)}`
-            );
-            shouldBroadcastReply = true;
-          } else {
-            this.statusHint.set(
-              `${this.call.peer()?.displayName || 'Peer'} enabled translation (${getLanguageLabel(pref.spokenLang)}). Pick your spoken language to reply translated.`
-            );
-          }
-        }
-        if (shouldBroadcastReply) {
-          await this.broadcastPref();
-        }
+      // Auto-enable vice versa when peer turns Translate ON and languages differ
+      if (
+        pref.enabled &&
+        pref.mutualSync &&
+        !this.userOverrodeInCall &&
+        !this.enabled() &&
+        getShortLang(pref.spokenLang) !== getShortLang(this.myLang())
+      ) {
+        this.enabled.set(true);
+        this.statusHint.set(null);
+        await this.broadcastPref();
       }
       return;
     }
@@ -342,16 +319,16 @@ export class CallTranslationService implements OnDestroy {
   }
 
   private async translateAndSendPhrase(rawText: string): Promise<boolean> {
-    const clean = rawText.trim();
+    const clean = String(rawText || '').trim();
     const callId = this.call.callId();
-    if (!clean || !callId || this.call.phase() === 'idle') return false;
+    if (!clean || !callId || this.call.phase() === 'idle' || !this.enabled()) return false;
 
-    const targetLang = this.effectiveTargetLang() || this.myLang();
+    const targetLang = this.peerLang() || this.myLang();
     const sourceShort = getShortLang(this.myLang());
     const targetShort = getShortLang(targetLang);
 
     let translatedText = clean;
-    if (sourceShort !== targetShort && targetShort !== 'auto') {
+    if (sourceShort !== targetShort) {
       const token = this.chat.sessionToken();
       if (!token) {
         this.statusHint.set('Sign-in session required to translate speech.');
@@ -360,11 +337,7 @@ export class CallTranslationService implements OnDestroy {
       this.translating.set(true);
       try {
         const res = await firstValueFrom(
-          this.http.post<{
-            ok: boolean;
-            translatedText?: string;
-            error?: string;
-          }>(
+          this.http.post<{ ok: boolean; translatedText?: string; error?: string }>(
             `${environment.backendUrl}/api/translate`,
             {
               text: clean,
@@ -383,12 +356,24 @@ export class CallTranslationService implements OnDestroy {
           this.statusHint.set(res?.error || 'Could not translate phrase.');
         }
       } catch {
-        this.statusHint.set('Translation request failed — sending original caption.');
+        this.statusHint.set('Translation service temporarily unreachable.');
       } finally {
         this.translating.set(false);
       }
     }
 
+    await this.publishCaptionAndEmit(clean, translatedText, this.myLang(), targetLang);
+    return true;
+  }
+
+  private async publishCaptionAndEmit(
+    originalText: string,
+    translatedText: string,
+    sourceLang: string,
+    targetLang: string
+  ): Promise<void> {
+    const callId = this.call.callId();
+    if (!callId) return;
     const captionId = this.makeId('cap');
     const createdAt = new Date().toISOString();
     const me = this.chat.currentUser();
@@ -396,9 +381,9 @@ export class CallTranslationService implements OnDestroy {
       id: captionId,
       direction: 'outgoing',
       speakerName: me?.displayName || 'You',
-      originalText: clean,
+      originalText,
       translatedText,
-      sourceLang: this.myLang(),
+      sourceLang,
       targetLang,
       createdAt,
     };
@@ -410,15 +395,14 @@ export class CallTranslationService implements OnDestroy {
       {
         id: captionId,
         speakerName: me?.displayName || 'Peer',
-        originalText: clean,
+        originalText,
         translatedText,
-        sourceLang: this.myLang(),
+        sourceLang,
         targetLang,
         createdAt,
       },
       { captionId }
     );
-    return true;
   }
 
   private appendCaption(item: CallCaptionItem): void {
@@ -426,6 +410,11 @@ export class CallTranslationService implements OnDestroy {
       if (list.some((c) => c.id === item.id)) return list;
       return [...list.slice(-19), item];
     });
+  }
+
+  private isMobileDevice(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
   }
 
   private getSpeechRecCtor(): SpeechRecCtor | null {
@@ -437,15 +426,28 @@ export class CallTranslationService implements OnDestroy {
     return win.SpeechRecognition || win.webkitSpeechRecognition || null;
   }
 
+  private startVoiceCapture(lang: string): void {
+    if (!this.speechFallbackToAudio && this.getSpeechRecCtor()) {
+      this.ensureRecognitionRunning(lang);
+      return;
+    }
+    this.ensureAudioChunkFallbackRunning();
+  }
+
   private ensureRecognitionRunning(lang: string): void {
     const Ctor = this.getSpeechRecCtor();
-    if (!Ctor) return;
+    if (!Ctor) {
+      this.speechFallbackToAudio = true;
+      this.ensureAudioChunkFallbackRunning();
+      return;
+    }
     if (this.recognition && this.recognition.lang === lang && this.listeningActive()) return;
 
-    this.stopRecognitionOnly();
+    this.stopVoiceCapture();
     const rec = new Ctor();
     rec.lang = lang;
-    rec.continuous = true;
+    // Android Chromium stalls in continuous=true; use utterance restart on mobile
+    rec.continuous = !this.isMobileDevice();
     rec.interimResults = true;
     rec.maxAlternatives = 1;
 
@@ -478,11 +480,9 @@ export class CallTranslationService implements OnDestroy {
     rec.onerror = (ev) => {
       const code = String(ev?.error || '');
       if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
-        this.recognitionFatalError = true;
-        this.listeningActive.set(false);
-        this.statusHint.set(
-          'Live speech capture blocked by browser mic lock; use the quick-type box below.'
-        );
+        this.speechFallbackToAudio = true;
+        this.stopVoiceCapture();
+        this.ensureAudioChunkFallbackRunning();
       }
     };
 
@@ -491,16 +491,17 @@ export class CallTranslationService implements OnDestroy {
       if (this.recognition !== rec) return;
       this.recognition = null;
       if (
+        !this.speechFallbackToAudio &&
         this.enabled() &&
         this.call.phase() === 'active' &&
         this.call.micEnabled() &&
-        !this.isTtsSpeaking &&
-        !this.recognitionFatalError
+        !this.isTtsSpeaking
       ) {
         if (this.recognitionRestartTimer) clearTimeout(this.recognitionRestartTimer);
         this.recognitionRestartTimer = setTimeout(() => {
           this.recognitionRestartTimer = null;
           if (
+            !this.speechFallbackToAudio &&
             this.enabled() &&
             this.call.phase() === 'active' &&
             this.call.micEnabled() &&
@@ -508,7 +509,7 @@ export class CallTranslationService implements OnDestroy {
           ) {
             this.ensureRecognitionRunning(this.myLang());
           }
-        }, 250);
+        }, 220);
       }
     };
 
@@ -522,13 +523,174 @@ export class CallTranslationService implements OnDestroy {
     }
   }
 
-  private stopRecognitionOnly(): void {
+  /**
+   * Taps the active WebRTC local audio track cleanly via MediaRecorder when OS/browser blocks
+   * Web Speech API alongside getUserMedia (such as Firefox, iOS, or restricted Android builds).
+   */
+  private ensureAudioChunkFallbackRunning(): void {
+    if (this.cloudAudioUnavailable) return;
+    if (this.activeRecorder || this.audioChunkLoopTimer) return;
+    const local = this.call.localStream();
+    if (
+      !local ||
+      local.getAudioTracks().length === 0 ||
+      typeof MediaRecorder === 'undefined' ||
+      !this.call.micEnabled() ||
+      !this.enabled() ||
+      this.call.phase() !== 'active'
+    ) {
+      if (!this.speechSupported()) {
+        this.statusHint.set(
+          'Live speech capture needs Chrome/Edge browser speech or microphone stream active.'
+        );
+      }
+      return;
+    }
+
+    const audioOnlyStream = new MediaStream(local.getAudioTracks());
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : '';
+
+    let recorder: MediaRecorder;
+    try {
+      recorder = mime
+        ? new MediaRecorder(audioOnlyStream, { mimeType: mime })
+        : new MediaRecorder(audioOnlyStream);
+    } catch {
+      return;
+    }
+
+    const chunks: Blob[] = [];
+    this.activeRecorder = recorder;
+    this.listeningActive.set(true);
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) {
+        chunks.push(ev.data);
+      }
+    };
+
+    recorder.onstop = () => {
+      if (this.activeRecorder === recorder) {
+        this.activeRecorder = null;
+      }
+      this.listeningActive.set(false);
+      const canContinue =
+        this.enabled() &&
+        this.call.phase() === 'active' &&
+        this.call.micEnabled() &&
+        !this.isTtsSpeaking &&
+        !this.cloudAudioUnavailable;
+
+      if (chunks.length > 0 && canContinue) {
+        const blob = new Blob(chunks, { type: recorder.mimeType || mime || 'audio/webm' });
+        if (blob.size > 2200) {
+          void this.sendAudioChunkForTranslation(blob);
+        }
+      }
+
+      if (canContinue) {
+        this.audioChunkLoopTimer = setTimeout(() => {
+          this.audioChunkLoopTimer = null;
+          this.ensureAudioChunkFallbackRunning();
+        }, 120);
+      }
+    };
+
+    try {
+      recorder.start();
+      this.audioChunkLoopTimer = setTimeout(() => {
+        this.audioChunkLoopTimer = null;
+        if (recorder.state !== 'inactive') {
+          recorder.stop();
+        }
+      }, 3200);
+    } catch {
+      this.activeRecorder = null;
+      this.listeningActive.set(false);
+    }
+  }
+
+  private async sendAudioChunkForTranslation(blob: Blob): Promise<void> {
+    const token = this.chat.sessionToken();
+    const callId = this.call.callId();
+    if (!token || !callId || this.cloudAudioUnavailable) return;
+
+    const targetLang = this.peerLang() || this.myLang();
+    if (getShortLang(targetLang) === getShortLang(this.myLang())) return;
+
+    const audioBase64 = await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const raw = String(reader.result || '');
+        const idx = raw.indexOf(';base64,');
+        resolve(idx !== -1 ? raw.slice(idx + 8) : '');
+      };
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(blob);
+    });
+    if (!audioBase64) return;
+
+    this.translating.set(true);
+    try {
+      const res = await firstValueFrom(
+        this.http.post<{
+          ok: boolean;
+          unavailable?: boolean;
+          originalText?: string;
+          translatedText?: string;
+        }>(
+          `${environment.backendUrl}/api/translate-audio`,
+          {
+            audioBase64,
+            mimeType: blob.type || 'audio/webm',
+            sourceLang: this.myLang(),
+            targetLang,
+          },
+          {
+            headers: { Authorization: `Bearer ${token}` },
+          }
+        )
+      );
+      if (res?.unavailable) {
+        this.cloudAudioUnavailable = true;
+        this.statusHint.set(
+          'Your browser mic is locked by WebRTC and backend audio STT (GEMINI_API_KEY) is not configured yet.'
+        );
+        return;
+      }
+      if (res?.ok && res.translatedText) {
+        await this.publishCaptionAndEmit(
+          res.originalText || '',
+          res.translatedText,
+          this.myLang(),
+          targetLang
+        );
+      }
+    } catch {
+      // Non-fatal transient error
+    } finally {
+      this.translating.set(false);
+    }
+  }
+
+  private stopVoiceCapture(): void {
     if (this.recognitionRestartTimer) {
       clearTimeout(this.recognitionRestartTimer);
       this.recognitionRestartTimer = null;
     }
+    if (this.audioChunkLoopTimer) {
+      clearTimeout(this.audioChunkLoopTimer);
+      this.audioChunkLoopTimer = null;
+    }
     this.interimText.set('');
     this.listeningActive.set(false);
+
     const rec = this.recognition;
     this.recognition = null;
     if (rec) {
@@ -541,10 +703,56 @@ export class CallTranslationService implements OnDestroy {
         // Ignore cleanup errors
       }
     }
+
+    const recorder = this.activeRecorder;
+    this.activeRecorder = null;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore recorder stop failures
+      }
+    }
+  }
+
+  private initVoiceList(): void {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    const refresh = () => {
+      try {
+        this.cachedVoices = window.speechSynthesis.getVoices() || [];
+      } catch {
+        this.cachedVoices = [];
+      }
+    };
+    refresh();
+    if ('onvoiceschanged' in window.speechSynthesis) {
+      window.speechSynthesis.onvoiceschanged = refresh;
+    }
+  }
+
+  private pickVoiceForLang(langCode: string): SpeechSynthesisVoice | null {
+    const voices = this.cachedVoices.length
+      ? this.cachedVoices
+      : typeof window !== 'undefined' && 'speechSynthesis' in window
+        ? window.speechSynthesis.getVoices()
+        : [];
+    if (!voices || voices.length === 0) return null;
+    const targetLower = String(langCode || '').toLowerCase();
+    const targetShort = getShortLang(langCode).toLowerCase();
+    return (
+      voices.find((v) => v.lang.toLowerCase() === targetLower) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(`${targetShort}-`)) ||
+      voices.find((v) => v.lang.toLowerCase().startsWith(targetShort)) ||
+      null
+    );
   }
 
   private speakTranslatedText(text: string, langCode: string): void {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+    if (
+      typeof window === 'undefined' ||
+      !('speechSynthesis' in window) ||
+      typeof SpeechSynthesisUtterance === 'undefined'
+    ) {
       return;
     }
     if (this.ttsResumeTimer) {
@@ -556,9 +764,9 @@ export class CallTranslationService implements OnDestroy {
       this.ttsFallbackTimer = null;
     }
 
-    // Pause local speech recognition and duck remote audio so TTS never loops back into mic
+    // Pause local speech capture and duck remote audio so TTS never loops into mic
     this.isTtsSpeaking = true;
-    this.stopRecognitionOnly();
+    this.stopVoiceCapture();
     this.call.setTranslationDucking(true);
 
     const finishTts = () => {
@@ -571,13 +779,8 @@ export class CallTranslationService implements OnDestroy {
       this.ttsResumeTimer = setTimeout(() => {
         this.ttsResumeTimer = null;
         this.isTtsSpeaking = false;
-        if (
-          this.enabled() &&
-          this.call.phase() === 'active' &&
-          this.call.micEnabled() &&
-          !this.recognitionFatalError
-        ) {
-          this.ensureRecognitionRunning(this.myLang());
+        if (this.enabled() && this.call.phase() === 'active' && this.call.micEnabled()) {
+          this.startVoiceCapture(this.myLang());
         }
       }, 350);
     };
@@ -585,7 +788,11 @@ export class CallTranslationService implements OnDestroy {
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
-      utter.lang = langCode || this.myLang();
+      const voice = this.pickVoiceForLang(langCode || this.myLang());
+      if (voice) {
+        utter.voice = voice;
+      }
+      utter.lang = voice?.lang || langCode || this.myLang();
       utter.rate = 1.02;
       utter.onend = finishTts;
       utter.onerror = finishTts;
@@ -617,7 +824,7 @@ export class CallTranslationService implements OnDestroy {
   }
 
   private resetForCallEnd(): void {
-    this.stopRecognitionOnly();
+    this.stopVoiceCapture();
     this.cancelSpeechSynthesis();
     this.enabled.set(false);
     this.panelOpen.set(false);
@@ -627,7 +834,8 @@ export class CallTranslationService implements OnDestroy {
     this.peerPref.set(null);
     this.captions.set([]);
     this.userOverrodeInCall = false;
-    this.recognitionFatalError = false;
+    this.speechFallbackToAudio = false;
+    this.cloudAudioUnavailable = false;
     this.lastPhraseKey = '';
     this.lastPhraseAt = 0;
   }
@@ -637,6 +845,11 @@ export class CallTranslationService implements OnDestroy {
       const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(CALL_MY_LANG_KEY) : null;
       if (saved && CALL_LANGUAGES.some((l) => l.code === saved)) {
         return saved;
+      }
+      if (typeof navigator !== 'undefined' && navigator.language) {
+        const navShort = getShortLang(navigator.language);
+        const match = CALL_LANGUAGES.find((l) => l.short === navShort);
+        if (match) return match.code;
       }
     } catch {
       // Ignore storage failures

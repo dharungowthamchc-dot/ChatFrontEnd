@@ -1328,11 +1328,23 @@ html.keyboard-open .workspace-frame .composer-wrap {
   }
 }
 
-.translate-lang-grid {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
+.translate-single-lang {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  align-items: end;
+}
+
+.translate-pair-badge {
+  font-size: 12px;
+  color: #b4c2ca;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(0, 168, 132, 0.12);
+  border: 1px solid rgba(0, 168, 132, 0.3);
+
+  strong {
+    color: #6ee7b7;
+  }
 }
 
 .lang-field {
@@ -1349,32 +1361,13 @@ html.keyboard-open .workspace-frame .composer-wrap {
 
   select {
     width: 100%;
-    padding: 7px 10px;
+    padding: 8px 10px;
     border-radius: 8px;
     border: 1px solid rgba(134, 150, 160, 0.25);
     background: #202c33;
     color: #e9edef;
-    font-size: 13px;
+    font-size: 14px;
     outline: none;
-  }
-}
-
-.lang-swap-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  border: 1px solid rgba(134, 150, 160, 0.25);
-  background: #2a3942;
-  color: #e9edef;
-  font-size: 16px;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
   }
 }
 
@@ -1409,44 +1402,7 @@ html.keyboard-open .workspace-frame .composer-wrap {
   border-radius: 8px;
 }
 
-.translate-manual-row {
-  display: flex;
-  gap: 8px;
-
-  input {
-    flex: 1;
-    min-width: 0;
-    padding: 7px 10px;
-    border-radius: 8px;
-    border: 1px solid rgba(134, 150, 160, 0.25);
-    background: #202c33;
-    color: #e9edef;
-    font-size: 13px;
-    outline: none;
-  }
-
-  .translate-send-btn {
-    padding: 7px 14px;
-    border-radius: 8px;
-    border: none;
-    background: #00a884;
-    color: #fff;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-  }
-}
-
 @media (max-width: 640px) {
-  .translate-lang-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .lang-swap-btn {
-    justify-self: center;
-  }
-
-  .call-translate-drawer input,
   .call-translate-drawer select {
     font-size: 16px;
   }

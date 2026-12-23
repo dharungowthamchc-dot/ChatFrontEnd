@@ -98,9 +98,9 @@
               type="button"
               class="audio-mode-pill speaker"
               (click)="translator.togglePanel()"
-              title="Live bidirectional translation settings"
+              title="Live voice translation language"
             >
-              🌐 {{ getShortLang(translator.myLang()).toUpperCase() }} ↔ {{ translator.effectiveTargetLang() ? getShortLang(translator.effectiveTargetLang()!).toUpperCase() : 'AUTO' }}
+              🌐 {{ getShortLang(translator.myLang()).toUpperCase() }} ↔ {{ translator.peerLang() ? getShortLang(translator.peerLang()!).toUpperCase() : '...' }}
             </button>
           }
           @if (!call.remoteAudioEnabled()) {
@@ -239,7 +239,7 @@
           <div class="translate-drawer-head">
             <div class="translate-title">
               <strong>🌐 Live Voice Translation</strong>
-              <small>{{ translator.listeningActive() ? 'Listening to your voice' : translator.translating() ? 'Translating...' : 'Two-way voice & captions' }}</small>
+              <small>{{ translator.listeningActive() ? 'Speak naturally — translating live voice' : translator.translating() ? 'Translating spoken audio...' : 'Choose your language — auto-translates vice versa' }}</small>
             </div>
             <div class="translate-head-actions">
               <button
@@ -261,9 +261,9 @@
             </div>
           </div>
 
-          <div class="translate-lang-grid">
+          <div class="translate-single-lang">
             <label class="lang-field">
-              <span>I speak</span>
+              <span>Choose Your Spoken Language</span>
               <select [value]="translator.myLang()" (change)="onMyLangChange($event)">
                 @for (lang of translator.languages; track lang.code) {
                   <option [value]="lang.code">{{ lang.label }}</option>
@@ -271,28 +271,18 @@
               </select>
             </label>
 
-            <button
-              type="button"
-              class="lang-swap-btn"
-              (click)="translator.swapLanguages()"
-              [disabled]="!translator.effectiveTargetLang()"
-              title="Swap languages"
-              aria-label="Swap languages"
-            >
-              ⇄
-            </button>
-
-            <label class="lang-field">
-              <span>Receiver gets</span>
-              <select [value]="translator.selectedTargetLang()" (change)="onTargetLangChange($event)">
-                <option value="auto">
-                  {{ translator.peerPref()?.spokenLang ? 'Auto (' + getLanguageLabel(translator.peerPref()!.spokenLang) + ')' : 'Auto (Partner choice)' }}
-                </option>
-                @for (lang of translator.languages; track lang.code) {
-                  <option [value]="lang.code">{{ lang.label }}</option>
-                }
-              </select>
-            </label>
+            <div class="translate-pair-badge">
+              @if (translator.hasLanguagePair()) {
+                <span>
+                  ⇄ Live: <strong>{{ getLanguageLabel(translator.myLang()) }}</strong> ↔
+                  <strong>{{ getLanguageLabel(translator.peerLang()!) }}</strong>
+                </span>
+              } @else if (translator.peerLang(); as pLang) {
+                <span>Partner language: <strong>{{ getLanguageLabel(pLang) }}</strong></span>
+              } @else {
+                <span>Waiting for partner language sync...</span>
+              }
+            </div>
           </div>
 
           <div class="translate-options-row">
@@ -302,37 +292,13 @@
               [class.active]="translator.speakAloud()"
               (click)="translator.toggleSpeakAloud()"
             >
-              {{ translator.speakAloud() ? '🔊 Speak aloud ON' : '🔇 Captions only' }}
-            </button>
-            <button
-              type="button"
-              class="translate-chip"
-              [class.active]="translator.mutualSync()"
-              (click)="translator.toggleMutualSync()"
-            >
-              {{ translator.mutualSync() ? '⇄ Vice versa sync ON' : '→ One-way only' }}
+              {{ translator.speakAloud() ? '🔊 Voice + Captions' : '💬 Captions only' }}
             </button>
           </div>
 
           @if (translator.statusHint(); as hint) {
             <div class="translate-hint">{{ hint }}</div>
           }
-
-          <div class="translate-manual-row">
-            <input
-              #manualPhraseInput
-              type="text"
-              placeholder="Or type phrase to translate & speak to receiver..."
-              (keydown.enter)="submitManualPhrase(manualPhraseInput)"
-            />
-            <button
-              type="button"
-              class="translate-send-btn"
-              (click)="submitManualPhrase(manualPhraseInput)"
-            >
-              Send
-            </button>
-          </div>
         </div>
       }
 
