@@ -9,18 +9,6 @@ import {
   deriveCallSessionKeys,
   generateCallEphemeralKeyPair,
 } from '../utils/e2ee-crypto';
-import {
-  MediaFrameCipherBox,
-  attachReceiverFrameDecryption,
-  attachReceiverScriptTransform,
-  attachSenderFrameEncryption,
-  attachSenderScriptTransform,
-  clearMediaWorkerCall,
-  configureMediaWorkerCall,
-  supportsEncodedFrameE2ee,
-  supportsLegacyEncodedStreamsE2ee,
-  supportsScriptTransformE2ee,
-} from '../utils/e2ee-media';
 import { UserProfile } from '../models/chat.models';
 import { environment } from '../../environments/environment';
 
@@ -54,8 +42,6 @@ export class CallService implements OnDestroy {
   private pc: RTCPeerConnection | null = null;
   private activeIceServers: RTCIceServer[] = RTC_CONFIG.iceServers || [];
   private localCallEpk: { pubJwk: JsonWebKey; privJwk: JsonWebKey } | null = null;
-  private frameCipherBox: MediaFrameCipherBox = { mode: 'bypass', frameKey: null };
-  private wrappedReceivers = new WeakSet<RTCRtpReceiver>();
   private pendingCandidates: RTCIceCandidateInit[] = [];
   private durationInterval: ReturnType<typeof setInterval> | null = null;
   private ringtoneInterval: ReturnType<typeof setInterval> | null = null;
@@ -65,12 +51,9 @@ export class CallService implements OnDestroy {
   private screenStream: MediaStream | null = null;
   private remoteAudioElement: HTMLAudioElement | null = null;
   private currentVideoDeviceId: string | null = null;
-  private sendDirTag: 1 | 2 = 1;
   private translationDucking = false;
   private customSinkApplied = false;
   private callPrepPromise: Promise<void> | null = null;
-  private callTransformMode: 'none' | 'script' | 'legacy' = 'none';
-  private senderTransformsOk = false;
   private readonly handleUserGesture = () => {
     this.unlockAudioContext();
     if (this.remoteAudioElement && this.remoteAudioStream()) {
@@ -518,13 +501,10 @@ export class CallService implements OnDestroy {
           await this.emitEncryptedOrPlainCallSignal('call:offer', activeCallId, { sdp: offer });
         }
       } else {
-        const addedTransceiver = this.pc.addTransceiver(screenTrack, {
+        this.pc.addTransceiver(screenTrack, {
           direction: 'sendrecv',
           streams: [display],
         });
-        if (this.callId()) {
-          this.wrapSenderE2ee(addedTransceiver.sender, this.callId()!, this.sendDirTag, 'video');
-        }
         if (this.callId()) {
           const activeCallId = this.callId()!;
           const offer = await this.pc.createOffer();
@@ -658,8 +638,6 @@ export class CallService implements OnDestroy {
       if (this.callPrepPromise) {
         await this.callPrepPromise.catch(() => undefined);
       }
-      const canFrameE2ee = supportsEncodedFrameE2ee() && this.e2ee.unlocked();
-      this.setFrameE2eeMode(activeId, canFrameE2ee ? 'pending' : 'bypass');
       if (!this.localCallEpk && this.e2ee.supported()) {
         this.localCallEpk = await generateCallEphemeralKeyPair();
       }
@@ -669,7 +647,6 @@ export class CallService implements OnDestroy {
       await this.emitEncryptedOrPlainCallSignal('call:offer', activeId, {
         sdp: offer,
         callEpk: this.localCallEpk?.pubJwk || null,
-        supportsFrameE2ee: this.senderTransformsOk && canFrameE2ee,
       });
       this.syncMediaState();
       return;
@@ -681,7 +658,6 @@ export class CallService implements OnDestroy {
       const unwrapped = await this.unwrapCallSignalPayload<{
         sdp?: RTCSessionDescriptionInit;
         callEpk?: JsonWebKey | null;
-        supportsFrameE2ee?: boolean;
       }>(data, activeId);
       if (!unwrapped?.sdp) {
         this.pushDiag('Rejected unverified or tampered call offer.');
@@ -692,40 +668,19 @@ export class CallService implements OnDestroy {
       if (!this.localCallEpk && this.e2ee.supported()) {
         this.localCallEpk = await generateCallEphemeralKeyPair();
       }
-      const canFrameE2ee =
-        Boolean(unwrapped.supportsFrameE2ee) && supportsEncodedFrameE2ee() && this.e2ee.unlocked();
-      let derivedFrameKey: CryptoKey | null = null;
-      let derivedFrameKeyRaw: Uint8Array | null = null;
       if (unwrapped.callEpk && this.localCallEpk) {
         const sessionKeys = await deriveCallSessionKeys(
           this.localCallEpk.privJwk,
           unwrapped.callEpk,
           activeId
         );
-        derivedFrameKey = sessionKeys.frameKey;
-        derivedFrameKeyRaw = sessionKeys.frameKeyRaw;
         this.callSecurityCode.set(sessionKeys.sasCode);
         this.isCallEncrypted.set(true);
       }
-      const frameActive = Boolean(canFrameE2ee && derivedFrameKey && derivedFrameKeyRaw);
-      this.setFrameE2eeMode(
-        activeId,
-        frameActive ? 'encrypted' : 'bypass',
-        derivedFrameKey,
-        derivedFrameKeyRaw
-      );
+      this.isFrameE2eeActive.set(false);
+      this.pushDiag('Media protection: DTLS-SRTP + E2EE-signed SDP fingerprints active.');
 
       const pc = this.pc ?? this.createPeerConnection(activeId, false);
-      const effectiveFrameE2ee = frameActive && this.senderTransformsOk;
-      if (frameActive && !this.senderTransformsOk) {
-        this.setFrameE2eeMode(activeId, 'bypass');
-      }
-      this.pushDiag(
-        effectiveFrameE2ee
-          ? `Media protection: AES-256-GCM Frame E2EE (${this.callTransformMode}) + DTLS-SRTP active.`
-          : 'Media protection: DTLS-SRTP + E2EE signaling active.'
-      );
-
       await pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
       const answer = await pc.createAnswer();
@@ -733,7 +688,6 @@ export class CallService implements OnDestroy {
       await this.emitEncryptedOrPlainCallSignal('call:answer', activeId, {
         sdp: answer,
         callEpk: this.localCallEpk?.pubJwk || null,
-        supportsFrameE2ee: effectiveFrameE2ee,
       });
       this.markCallActive();
       return;
@@ -745,7 +699,6 @@ export class CallService implements OnDestroy {
       const unwrapped = await this.unwrapCallSignalPayload<{
         sdp?: RTCSessionDescriptionInit;
         callEpk?: JsonWebKey | null;
-        supportsFrameE2ee?: boolean;
       }>(data, activeId);
       if (!unwrapped?.sdp) {
         this.pushDiag('Rejected unverified or tampered call answer.');
@@ -761,20 +714,9 @@ export class CallService implements OnDestroy {
         );
         this.callSecurityCode.set(sessionKeys.sasCode);
         this.isCallEncrypted.set(true);
-        const frameActive =
-          Boolean(unwrapped.supportsFrameE2ee) && this.senderTransformsOk && this.e2ee.unlocked();
-        if (frameActive) {
-          this.setFrameE2eeMode(activeId, 'encrypted', sessionKeys.frameKey, sessionKeys.frameKeyRaw);
-          this.pushDiag(
-            `Media protection: AES-256-GCM Frame E2EE (${this.callTransformMode}) + DTLS-SRTP active.`
-          );
-        } else {
-          this.setFrameE2eeMode(activeId, 'bypass');
-          this.pushDiag('Media protection: DTLS-SRTP + E2EE signaling active.');
-        }
-      } else {
-        this.setFrameE2eeMode(activeId, 'bypass');
       }
+      this.isFrameE2eeActive.set(false);
+      this.pushDiag('Media protection: DTLS-SRTP + E2EE-signed SDP fingerprints active.');
 
       await this.pc.setRemoteDescription(new RTCSessionDescription(unwrapped.sdp));
       await this.drainIceCandidates();
@@ -818,91 +760,28 @@ export class CallService implements OnDestroy {
     }
   }
 
-  private setFrameE2eeMode(
-    callId: string,
-    mode: 'pending' | 'encrypted' | 'bypass',
-    frameKey: CryptoKey | null = null,
-    frameKeyRaw: Uint8Array | null = null
-  ): void {
-    this.frameCipherBox.mode = mode;
-    this.frameCipherBox.frameKey = frameKey;
-    this.isFrameE2eeActive.set(mode === 'encrypted');
-    configureMediaWorkerCall(callId, mode, frameKeyRaw);
-  }
-
-  private wrapSenderE2ee(
-    sender: RTCRtpSender,
-    callId: string,
-    directionTag: number,
-    kind: 'audio' | 'video'
-  ): boolean {
-    if (this.callTransformMode === 'script') {
-      return attachSenderScriptTransform(sender, callId, directionTag, kind);
-    }
-    if (this.callTransformMode === 'legacy') {
-      return attachSenderFrameEncryption(sender, this.frameCipherBox, directionTag, kind);
-    }
-    return false;
-  }
-
-  private wrapReceiverE2ee(
-    receiver: RTCRtpReceiver,
-    callId: string,
-    expectedDirectionTag: number,
-    kind: 'audio' | 'video'
-  ): boolean {
-    if (this.callTransformMode === 'script') {
-      return attachReceiverScriptTransform(receiver, callId, expectedDirectionTag, kind);
-    }
-    if (this.callTransformMode === 'legacy') {
-      return attachReceiverFrameDecryption(receiver, this.frameCipherBox, expectedDirectionTag, kind);
-    }
-    return false;
-  }
-
   private createPeerConnection(callId: string, isOfferer: boolean): RTCPeerConnection {
     if (this.pc) {
       this.pc.close();
     }
 
     const useRelayOnly = this.protectCallIp() && this.hasTurnRelay();
-    const canE2ee = this.e2ee.unlocked() && this.frameCipherBox.mode !== 'bypass';
-    const wantScript = canE2ee && supportsScriptTransformE2ee();
-    const wantLegacy = !wantScript && canE2ee && supportsLegacyEncodedStreamsE2ee();
-    this.callTransformMode = wantScript ? 'script' : wantLegacy ? 'legacy' : 'none';
-
-    const config: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
+    const config: RTCConfiguration = {
       iceServers: this.activeIceServers,
     };
     if (useRelayOnly) {
       config.iceTransportPolicy = 'relay';
     }
-    if (wantLegacy) {
-      config.encodedInsertableStreams = true;
-    }
 
     const pc = new RTCPeerConnection(config);
     const remote = new MediaStream();
     this.remoteStream.set(remote);
-    const sendDirTag = isOfferer ? 1 : 2;
-    this.sendDirTag = sendDirTag;
-    const recvDirTag = isOfferer ? 2 : 1;
 
     const local = this.localStream();
-    let wrappedAll = this.callTransformMode !== 'none';
     if (local) {
       for (const track of local.getTracks()) {
         track.enabled = true;
-        const sender = pc.addTrack(track, local);
-        if (this.callTransformMode !== 'none') {
-          const ok = this.wrapSenderE2ee(
-            sender,
-            callId,
-            sendDirTag,
-            track.kind === 'audio' ? 'audio' : 'video'
-          );
-          if (!ok) wrappedAll = false;
-        }
+        pc.addTrack(track, local);
       }
     }
 
@@ -910,48 +789,14 @@ export class CallService implements OnDestroy {
       const hasAudio = Boolean(local?.getAudioTracks().length);
       const hasVideo = Boolean(local?.getVideoTracks().length);
       if (!hasAudio) {
-        const tr = pc.addTransceiver('audio', { direction: 'recvonly' });
-        if (this.callTransformMode !== 'none') {
-          if (!this.wrapSenderE2ee(tr.sender, callId, sendDirTag, 'audio')) {
-            wrappedAll = false;
-          }
-        }
+        pc.addTransceiver('audio', { direction: 'recvonly' });
       }
       if (this.callType() === 'video' && !hasVideo) {
-        const tr = pc.addTransceiver('video', { direction: 'recvonly' });
-        if (this.callTransformMode !== 'none') {
-          if (!this.wrapSenderE2ee(tr.sender, callId, sendDirTag, 'video')) {
-            wrappedAll = false;
-          }
-        }
+        pc.addTransceiver('video', { direction: 'recvonly' });
       }
-    }
-
-    this.senderTransformsOk = wrappedAll;
-    if (this.callTransformMode !== 'none' && !wrappedAll) {
-      this.pushDiag(
-        `Sender frame transform (${this.callTransformMode}) failed to attach — using standard DTLS-SRTP.`
-      );
-      this.setFrameE2eeMode(callId, 'bypass');
     }
 
     pc.ontrack = (ev) => {
-      const trackKind = ev.track?.kind === 'audio' ? 'audio' : 'video';
-      // Attach receiver transform synchronously before media frames start decoding
-      if (
-        this.callTransformMode !== 'none' &&
-        this.frameCipherBox.mode !== 'bypass' &&
-        ev.receiver &&
-        !this.wrappedReceivers.has(ev.receiver)
-      ) {
-        this.wrappedReceivers.add(ev.receiver);
-        const recOk = this.wrapReceiverE2ee(ev.receiver, callId, recvDirTag, trackKind);
-        if (!recOk) {
-          this.pushDiag(`Receiver frame transform (${trackKind}) unsupported — switching to DTLS-SRTP.`);
-          this.setFrameE2eeMode(callId, 'bypass');
-        }
-      }
-
       const localIds = new Set(
         [
           ...(this.localStream()?.getTracks() ?? []),
@@ -1217,9 +1062,6 @@ export class CallService implements OnDestroy {
     this.stopStream(this.localStream());
     this.stopStream(this.remoteStream());
 
-    const activeId = this.callId();
-    clearMediaWorkerCall(activeId);
-
     this.phase.set('idle');
     this.callId.set(null);
     this.peer.set(null);
@@ -1236,8 +1078,6 @@ export class CallService implements OnDestroy {
     this.translationDucking = false;
     this.customSinkApplied = false;
     this.callPrepPromise = null;
-    this.callTransformMode = 'none';
-    this.senderTransformsOk = false;
     this.micEnabled.set(true);
     this.cameraEnabled.set(true);
     this.elapsedSeconds.set(0);
@@ -1246,8 +1086,6 @@ export class CallService implements OnDestroy {
     this.isCallEncrypted.set(false);
     this.isFrameE2eeActive.set(false);
     this.localCallEpk = null;
-    this.frameCipherBox = { mode: 'bypass', frameKey: null };
-    this.wrappedReceivers = new WeakSet<RTCRtpReceiver>();
   }
 
   setProtectCallIp(enabled: boolean): void {
