@@ -162,8 +162,8 @@ describe('CallOverlayComponent', () => {
     const drawer = fixture.nativeElement.querySelector('.call-translate-drawer') as HTMLElement;
     expect(drawer).toBeTruthy();
     expect(drawer.textContent).toContain('Live Voice Translation');
-    expect(drawer.querySelectorAll('select').length).toBe(1);
-    expect(drawer.querySelector('input[type="text"]')).toBeNull();
+    expect(drawer.querySelectorAll('select').length).toBe(2);
+    expect(drawer.querySelector('input')).toBeNull();
   });
 
   it('shows Tap to Hear Voice prompt when browser blocks remote audio autoplay', async () => {

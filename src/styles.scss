@@ -1262,6 +1262,15 @@ html.keyboard-open .workspace-frame .composer-wrap {
   }
 }
 
+.call-caption-status {
+  font-size: 11px;
+  font-weight: 700;
+  color: #6ee7b7;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .call-caption-interim {
   font-size: 12px;
   color: #6ee7b7;
@@ -1328,22 +1337,29 @@ html.keyboard-open .workspace-frame .composer-wrap {
   }
 }
 
-.translate-single-lang {
-  display: flex;
-  flex-direction: column;
+.translate-lang-grid {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   gap: 8px;
+  align-items: end;
 }
 
-.translate-pair-badge {
-  font-size: 12px;
-  color: #b4c2ca;
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(0, 168, 132, 0.12);
-  border: 1px solid rgba(0, 168, 132, 0.3);
+.lang-swap-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(134, 150, 160, 0.25);
+  background: #2a3942;
+  color: #e9edef;
+  font-size: 16px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 
-  strong {
-    color: #6ee7b7;
+  &:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 }
 
@@ -1403,6 +1419,14 @@ html.keyboard-open .workspace-frame .composer-wrap {
 }
 
 @media (max-width: 640px) {
+  .translate-lang-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .lang-swap-btn {
+    justify-self: center;
+  }
+
   .call-translate-drawer select {
     font-size: 16px;
   }

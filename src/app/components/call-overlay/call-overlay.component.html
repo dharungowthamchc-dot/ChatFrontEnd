@@ -98,9 +98,9 @@
               type="button"
               class="audio-mode-pill speaker"
               (click)="translator.togglePanel()"
-              title="Live voice translation language"
+              title="Live voice translation languages"
             >
-              🌐 {{ getShortLang(translator.myLang()).toUpperCase() }} ↔ {{ translator.peerLang() ? getShortLang(translator.peerLang()!).toUpperCase() : '...' }}
+              🌐 {{ getShortLang(translator.myLang()).toUpperCase() }} → {{ translator.effectiveTargetLang() ? getShortLang(translator.effectiveTargetLang()!).toUpperCase() : 'SET' }}
             </button>
           }
           @if (!call.remoteAudioEnabled()) {
@@ -227,8 +227,23 @@
         </div>
       </div>
 
-      @if (translator.recentCaptions().length > 0 || translator.interimText()) {
+      @if (translator.enabled() || translator.recentCaptions().length > 0 || translator.interimText()) {
         <div class="call-captions-bar" aria-live="polite" aria-label="Live translated call captions">
+          @if (translator.enabled()) {
+            <div class="call-caption-status">
+              @if (translator.speakingTranslation()) {
+                <span>🔊 Speaking translated voice...</span>
+              } @else if (translator.translating()) {
+                <span>⏳ Translating...</span>
+              } @else if (translator.listeningActive()) {
+                <span>
+                  🎤 Listening ({{ getLanguageLabel(translator.myLang()) }} → {{ translator.effectiveTargetLang() ? getLanguageLabel(translator.effectiveTargetLang()!) : 'choose target' }})
+                </span>
+              } @else {
+                <span>🌐 Live Translate Ready</span>
+              }
+            </div>
+          }
           @for (cap of translator.recentCaptions(); track cap.id) {
             <div class="call-caption-item" [class.mine]="cap.direction === 'outgoing'">
               <div class="cap-head">
@@ -242,7 +257,7 @@
             </div>
           }
           @if (translator.interimText(); as liveText) {
-            <div class="call-caption-interim">🎤 Listening: {{ liveText }}</div>
+            <div class="call-caption-interim">🎤 Hearing: {{ liveText }}</div>
           }
         </div>
       }
@@ -252,7 +267,7 @@
           <div class="translate-drawer-head">
             <div class="translate-title">
               <strong>🌐 Live Voice Translation</strong>
-              <small>{{ translator.listeningActive() ? 'Speak naturally — translating live voice' : translator.translating() ? 'Translating spoken audio...' : 'Choose your language — auto-translates vice versa' }}</small>
+              <small>{{ translator.listeningActive() ? 'Speak naturally — voice translates live to receiver' : translator.translating() ? 'Translating spoken audio...' : 'Choose your language & receiver language (voice only)' }}</small>
             </div>
             <div class="translate-head-actions">
               <button
@@ -274,9 +289,9 @@
             </div>
           </div>
 
-          <div class="translate-single-lang">
+          <div class="translate-lang-grid">
             <label class="lang-field">
-              <span>Choose Your Spoken Language</span>
+              <span>I speak</span>
               <select [value]="translator.myLang()" (change)="onMyLangChange($event)">
                 @for (lang of translator.languages; track lang.code) {
                   <option [value]="lang.code">{{ lang.label }}</option>
@@ -284,18 +299,28 @@
               </select>
             </label>
 
-            <div class="translate-pair-badge">
-              @if (translator.hasLanguagePair()) {
-                <span>
-                  ⇄ Live: <strong>{{ getLanguageLabel(translator.myLang()) }}</strong> ↔
-                  <strong>{{ getLanguageLabel(translator.peerLang()!) }}</strong>
-                </span>
-              } @else if (translator.peerLang(); as pLang) {
-                <span>Partner language: <strong>{{ getLanguageLabel(pLang) }}</strong></span>
-              } @else {
-                <span>Waiting for partner language sync...</span>
-              }
-            </div>
+            <button
+              type="button"
+              class="lang-swap-btn"
+              (click)="translator.swapLanguages()"
+              [disabled]="!translator.hasLanguagePair()"
+              title="Swap languages"
+              aria-label="Swap languages"
+            >
+              ⇄
+            </button>
+
+            <label class="lang-field">
+              <span>Translate to</span>
+              <select [value]="translator.selectedTargetLang()" (change)="onTargetLangChange($event)">
+                <option value="auto">
+                  {{ translator.peerLang() ? 'Auto (' + getLanguageLabel(translator.peerLang()!) + ')' : 'Auto (Partner choice)' }}
+                </option>
+                @for (lang of translator.languages; track lang.code) {
+                  <option [value]="lang.code">{{ lang.label }}</option>
+                }
+              </select>
+            </label>
           </div>
 
           <div class="translate-options-row">
@@ -305,7 +330,15 @@
               [class.active]="translator.speakAloud()"
               (click)="translator.toggleSpeakAloud()"
             >
-              {{ translator.speakAloud() ? '🔊 Voice + Captions' : '💬 Captions only' }}
+              {{ translator.speakAloud() ? '🔊 Speak translation aloud' : '💬 Captions only' }}
+            </button>
+            <button
+              type="button"
+              class="translate-chip"
+              [class.active]="translator.mutualSync()"
+              (click)="translator.toggleMutualSync()"
+            >
+              {{ translator.mutualSync() ? '⇄ Vice versa auto-sync ON' : '→ One-way only' }}
             </button>
           </div>
 

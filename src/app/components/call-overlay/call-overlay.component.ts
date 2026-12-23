@@ -27,6 +27,11 @@ export class CallOverlayComponent {
     if (val) void this.translator.setMyLanguage(val);
   }
 
+  onTargetLangChange(event: Event): void {
+    const val = (event.target as HTMLSelectElement)?.value;
+    if (val) void this.translator.setTargetLanguage(val);
+  }
+
   @ViewChild('localVideo') localVideoRef?: ElementRef<HTMLVideoElement>;
   @ViewChild('remoteVideo') remoteVideoRef?: ElementRef<HTMLVideoElement>;
   @ViewChild('remoteAudio') remoteAudioRef?: ElementRef<HTMLAudioElement>;
