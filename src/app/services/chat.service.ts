@@ -405,6 +405,12 @@ export class ChatService {
         key: `${eventName}|${callId}|${cand?.sdpMid ?? ''}|${cand?.sdpMLineIndex ?? ''}|${cand?.candidate ?? ''}`,
       };
     }
+    if (eventName === 'call:caption' || eventName === 'call:translate-pref') {
+      const encIv = (p['encryptedSignal'] as { iv?: string } | undefined)?.iv || '';
+      const uid = String(p['captionId'] || p['prefId'] || encIv || '');
+      if (uid) return { key: `${eventName}|${callId}|${uid}` };
+      return null;
+    }
     return { key: `${eventName}|${callId}|${String(p['reason'] || '')}` };
   }
 
@@ -534,6 +540,8 @@ export class ChatService {
       'call:answer',
       'call:ice-candidate',
       'call:media-state',
+      'call:translate-pref',
+      'call:caption',
       'call:ended',
       'call:sync-close',
     ];

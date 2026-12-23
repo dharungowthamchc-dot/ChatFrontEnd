@@ -131,4 +131,36 @@ describe('CallOverlayComponent', () => {
     expect(noticeEl).toBeTruthy();
     expect(noticeEl.textContent).not.toContain('Download Local CA Cert');
   });
+
+  it('shows Live Call Translation button and drawer in normal audio and video calls', async () => {
+    const call = TestBed.inject(CallService);
+    call.phase.set('active');
+    call.callType.set('audio');
+    call.peer.set({
+      id: 'bob',
+      username: 'bob',
+      displayName: 'Bob Smith',
+      phone: '+1 555-0102',
+      about: 'Available',
+      avatarColor: '#0088cc',
+      isBot: false,
+      online: true,
+      lastSeen: new Date().toISOString(),
+    });
+
+    const fixture = TestBed.createComponent(CallOverlayComponent);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const translateBtn = fixture.nativeElement.querySelector(
+      'button[aria-label="Live Call Translation"]'
+    ) as HTMLButtonElement;
+    expect(translateBtn).toBeTruthy();
+
+    translateBtn.click();
+    fixture.detectChanges();
+    const drawer = fixture.nativeElement.querySelector('.call-translate-drawer') as HTMLElement;
+    expect(drawer).toBeTruthy();
+    expect(drawer.textContent).toContain('Live Voice Translation');
+  });
 });

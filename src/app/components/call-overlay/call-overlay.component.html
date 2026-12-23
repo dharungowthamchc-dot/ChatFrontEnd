@@ -93,6 +93,16 @@
           >
             {{ call.audioOutputMode() === 'speaker' ? '🔊 Speaker' : '🔈 Normal' }}
           </button>
+          @if (translator.enabled()) {
+            <button
+              type="button"
+              class="audio-mode-pill speaker"
+              (click)="translator.togglePanel()"
+              title="Live bidirectional translation settings"
+            >
+              🌐 {{ getShortLang(translator.myLang()).toUpperCase() }} ↔ {{ translator.effectiveTargetLang() ? getShortLang(translator.effectiveTargetLang()!).toUpperCase() : 'AUTO' }}
+            </button>
+          }
           @if (!call.remoteAudioEnabled()) {
             <span class="remote-badge">Peer muted</span>
           }
@@ -203,6 +213,128 @@
           }
         </div>
       </div>
+
+      @if (translator.recentCaptions().length > 0 || translator.interimText()) {
+        <div class="call-captions-bar" aria-live="polite" aria-label="Live translated call captions">
+          @for (cap of translator.recentCaptions(); track cap.id) {
+            <div class="call-caption-item" [class.mine]="cap.direction === 'outgoing'">
+              <div class="cap-head">
+                <strong>{{ cap.direction === 'outgoing' ? 'You' : cap.speakerName }}</strong>
+                <span class="cap-lang-tag">{{ getShortLang(cap.sourceLang).toUpperCase() }} → {{ getShortLang(cap.targetLang).toUpperCase() }}</span>
+              </div>
+              <div class="cap-translated">{{ cap.translatedText }}</div>
+              @if (cap.originalText && cap.originalText !== cap.translatedText) {
+                <div class="cap-original">{{ cap.originalText }}</div>
+              }
+            </div>
+          }
+          @if (translator.interimText(); as liveText) {
+            <div class="call-caption-interim">🎤 Listening: {{ liveText }}</div>
+          }
+        </div>
+      }
+
+      @if (translator.panelOpen()) {
+        <div class="call-translate-drawer" role="region" aria-label="Live call translation controls">
+          <div class="translate-drawer-head">
+            <div class="translate-title">
+              <strong>🌐 Live Voice Translation</strong>
+              <small>{{ translator.listeningActive() ? 'Listening to your voice' : translator.translating() ? 'Translating...' : 'Two-way voice & captions' }}</small>
+            </div>
+            <div class="translate-head-actions">
+              <button
+                type="button"
+                class="translate-power-btn"
+                [class.on]="translator.enabled()"
+                (click)="translator.toggleEnabled()"
+              >
+                {{ translator.enabled() ? 'Translate ON' : 'Turn ON' }}
+              </button>
+              <button
+                type="button"
+                class="icon-btn"
+                (click)="translator.togglePanel()"
+                aria-label="Close translation panel"
+              >
+                &times;
+              </button>
+            </div>
+          </div>
+
+          <div class="translate-lang-grid">
+            <label class="lang-field">
+              <span>I speak</span>
+              <select [value]="translator.myLang()" (change)="onMyLangChange($event)">
+                @for (lang of translator.languages; track lang.code) {
+                  <option [value]="lang.code">{{ lang.label }}</option>
+                }
+              </select>
+            </label>
+
+            <button
+              type="button"
+              class="lang-swap-btn"
+              (click)="translator.swapLanguages()"
+              [disabled]="!translator.effectiveTargetLang()"
+              title="Swap languages"
+              aria-label="Swap languages"
+            >
+              ⇄
+            </button>
+
+            <label class="lang-field">
+              <span>Receiver gets</span>
+              <select [value]="translator.selectedTargetLang()" (change)="onTargetLangChange($event)">
+                <option value="auto">
+                  {{ translator.peerPref()?.spokenLang ? 'Auto (' + getLanguageLabel(translator.peerPref()!.spokenLang) + ')' : 'Auto (Partner choice)' }}
+                </option>
+                @for (lang of translator.languages; track lang.code) {
+                  <option [value]="lang.code">{{ lang.label }}</option>
+                }
+              </select>
+            </label>
+          </div>
+
+          <div class="translate-options-row">
+            <button
+              type="button"
+              class="translate-chip"
+              [class.active]="translator.speakAloud()"
+              (click)="translator.toggleSpeakAloud()"
+            >
+              {{ translator.speakAloud() ? '🔊 Speak aloud ON' : '🔇 Captions only' }}
+            </button>
+            <button
+              type="button"
+              class="translate-chip"
+              [class.active]="translator.mutualSync()"
+              (click)="translator.toggleMutualSync()"
+            >
+              {{ translator.mutualSync() ? '⇄ Vice versa sync ON' : '→ One-way only' }}
+            </button>
+          </div>
+
+          @if (translator.statusHint(); as hint) {
+            <div class="translate-hint">{{ hint }}</div>
+          }
+
+          <div class="translate-manual-row">
+            <input
+              #manualPhraseInput
+              type="text"
+              placeholder="Or type phrase to translate & speak to receiver..."
+              (keydown.enter)="submitManualPhrase(manualPhraseInput)"
+            />
+            <button
+              type="button"
+              class="translate-send-btn"
+              (click)="submitManualPhrase(manualPhraseInput)"
+            >
+              Send
+            </button>
+          </div>
+        </div>
+      }
 
       <footer class="stage-controls">
         <button
@@ -324,6 +456,24 @@
             </svg>
           </button>
         }
+
+        <button
+          type="button"
+          class="ctrl-btn"
+          [class.active-share]="translator.enabled() || translator.panelOpen()"
+          (click)="translator.togglePanel()"
+          title="Live Call Translation (Choose language & vice versa)"
+          aria-label="Live Call Translation"
+        >
+          <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M5 8l6 6"/>
+            <path d="M4 14l6-6 2-3"/>
+            <path d="M2 5h12"/>
+            <path d="M7 2h1"/>
+            <path d="M22 22l-5-10-5 10"/>
+            <path d="M14 18h6"/>
+          </svg>
+        </button>
 
         <button
           type="button"

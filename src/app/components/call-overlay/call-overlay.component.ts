@@ -1,5 +1,10 @@
 import { Component, ElementRef, ViewChild, effect, inject, signal } from '@angular/core';
 import { CallService } from '../../services/call.service';
+import {
+  CallTranslationService,
+  getLanguageLabel,
+  getShortLang,
+} from '../../services/call-translation.service';
 import { getInitials } from '../../utils/formatters';
 
 @Component({
@@ -11,8 +16,28 @@ import { getInitials } from '../../utils/formatters';
 })
 export class CallOverlayComponent {
   readonly call = inject(CallService);
+  readonly translator = inject(CallTranslationService);
   readonly showDiagnostics = signal(false);
   getInitials = getInitials;
+  getLanguageLabel = getLanguageLabel;
+  getShortLang = getShortLang;
+
+  onMyLangChange(event: Event): void {
+    const val = (event.target as HTMLSelectElement)?.value;
+    if (val) void this.translator.setMyLanguage(val);
+  }
+
+  onTargetLangChange(event: Event): void {
+    const val = (event.target as HTMLSelectElement)?.value;
+    if (val) void this.translator.setTargetLanguage(val);
+  }
+
+  submitManualPhrase(input: HTMLInputElement): void {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = '';
+    void this.translator.sendManualPhrase(text);
+  }
 
   @ViewChild('localVideo') localVideoRef?: ElementRef<HTMLVideoElement>;
   @ViewChild('remoteVideo') remoteVideoRef?: ElementRef<HTMLVideoElement>;

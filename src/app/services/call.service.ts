@@ -60,6 +60,7 @@ export class CallService implements OnDestroy {
   private remoteAudioElement: HTMLAudioElement | null = null;
   private currentVideoDeviceId: string | null = null;
   private sendDirTag: 1 | 2 = 1;
+  private translationDucking = false;
   private readonly handleUserGesture = () => {
     this.unlockAudioContext();
   };
@@ -300,12 +301,19 @@ export class CallService implements OnDestroy {
     await this.applyAudioOutputMode(next);
   }
 
+  setTranslationDucking(ducking: boolean): void {
+    this.translationDucking = ducking;
+    const el = this.remoteAudioElement;
+    if (!el) return;
+    el.volume = ducking ? 0.14 : this.audioOutputMode() === 'speaker' ? 1.0 : 0.45;
+  }
+
   private async applyAudioOutputMode(mode: 'normal' | 'speaker'): Promise<void> {
     const el = this.remoteAudioElement;
     if (!el) return;
 
     // Normal mode uses softer earpiece/headset level; Speaker mode uses full loudspeaker output
-    el.volume = mode === 'speaker' ? 1.0 : 0.45;
+    el.volume = this.translationDucking ? 0.14 : mode === 'speaker' ? 1.0 : 0.45;
 
     const sinkCapable = el as unknown as { setSinkId?: (deviceId: string) => Promise<void> };
     if (typeof sinkCapable.setSinkId !== 'function' || !navigator.mediaDevices?.enumerateDevices) {
@@ -1104,6 +1112,7 @@ export class CallService implements OnDestroy {
     this.swappedScreens.set(false);
     this.currentVideoDeviceId = null;
     this.remoteAudioElement = null;
+    this.translationDucking = false;
     this.micEnabled.set(true);
     this.cameraEnabled.set(true);
     this.elapsedSeconds.set(0);
@@ -1217,6 +1226,40 @@ export class CallService implements OnDestroy {
       this.isCallEncrypted.set(true);
       this.callSecurityCode.set(sas);
     }
+  }
+
+  async sendCustomCallSignal(
+    event: 'call:translate-pref' | 'call:caption',
+    callId: string,
+    body: Record<string, unknown>,
+    extraTop: Record<string, unknown> = {}
+  ): Promise<void> {
+    const me = this.chat.currentUser();
+    const peer = this.peer();
+    const peerPub = this.resolvePeerPublicKey();
+    if (me && peer && peerPub && this.e2ee.unlocked()) {
+      try {
+        const encryptedSignal = await this.e2ee.encryptCallSignal(
+          me.id,
+          peer.id,
+          peerPub,
+          callId,
+          body
+        );
+        this.chat.emitCallSignal(event, { callId, ...extraTop, encryptedSignal });
+        return;
+      } catch {
+        // Fallback if WebCrypto unavailable
+      }
+    }
+    this.chat.emitCallSignal(event, { callId, ...extraTop, ...body });
+  }
+
+  async unwrapCustomCallSignal<T>(
+    data: Record<string, unknown>,
+    callId: string
+  ): Promise<T | null> {
+    return this.unwrapCallSignalPayload<T>(data, callId);
   }
 
   private async emitEncryptedOrPlainCallSignal(
